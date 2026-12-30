@@ -105,31 +105,35 @@ export async function createPlayerInvitation(
   const rawToken = generateSecureToken();
   const tokenHash = hashToken(rawToken);
 
-  const [created] = await db
-    .insert(playerInvitations)
-    .values({
+  const created = await db.transaction(async (tx) => {
+    const [inserted] = await tx
+      .insert(playerInvitations)
+      .values({
+        campaignId: campaign.id,
+        kind: 'join',
+        targetMemberId: null,
+        tokenHash,
+        label,
+        createdByUserId: gmCtx.user.id,
+      })
+      .returning({
+        id: playerInvitations.id,
+        campaignId: playerInvitations.campaignId,
+        kind: playerInvitations.kind,
+        label: playerInvitations.label,
+        createdAt: playerInvitations.createdAt,
+      });
+
+    await recordAuditLog(tx, {
+      actorUserId: gmCtx.user.id,
       campaignId: campaign.id,
-      kind: 'join',
-      targetMemberId: null,
-      tokenHash,
-      label,
-      createdByUserId: gmCtx.user.id,
-    })
-    .returning({
-      id: playerInvitations.id,
-      campaignId: playerInvitations.campaignId,
-      kind: playerInvitations.kind,
-      label: playerInvitations.label,
-      createdAt: playerInvitations.createdAt,
+      action: 'player_invitation.created',
+      targetType: 'player_invitation',
+      targetId: inserted.id,
+      metadata: { label: inserted.label },
     });
 
-  await recordAuditLog(db, {
-    actorUserId: gmCtx.user.id,
-    campaignId: campaign.id,
-    action: 'player_invitation.created',
-    targetType: 'player_invitation',
-    targetId: created.id,
-    metadata: { label: created.label },
+    return inserted;
   });
 
   return {
@@ -147,35 +151,39 @@ export async function revokePlayerInvitation(
 ) {
   const { gmCtx, campaign } = await assertCampaignGm(db, ctx, campaignId);
 
-  const [updated] = await db
-    .update(playerInvitations)
-    .set({ revokedAt: new Date() })
-    .where(
-      and(
-        eq(playerInvitations.id, invitationId),
-        eq(playerInvitations.campaignId, campaign.id),
-        isNull(playerInvitations.usedAt),
-        isNull(playerInvitations.revokedAt)
+  const updated = await db.transaction(async (tx) => {
+    const [row] = await tx
+      .update(playerInvitations)
+      .set({ revokedAt: new Date() })
+      .where(
+        and(
+          eq(playerInvitations.id, invitationId),
+          eq(playerInvitations.campaignId, campaign.id),
+          isNull(playerInvitations.usedAt),
+          isNull(playerInvitations.revokedAt)
+        )
       )
-    )
-    .returning({
-      id: playerInvitations.id,
-      revokedAt: playerInvitations.revokedAt,
+      .returning({
+        id: playerInvitations.id,
+        revokedAt: playerInvitations.revokedAt,
+      });
+
+    if (!row) {
+      throw notFound(
+        'INVITATION_NOT_REVOCABLE',
+        'No s’ha trobat una invitació pendent per revocar en aquesta campanya.'
+      );
+    }
+
+    await recordAuditLog(tx, {
+      actorUserId: gmCtx.user.id,
+      campaignId: campaign.id,
+      action: 'player_invitation.revoked',
+      targetType: 'player_invitation',
+      targetId: row.id,
     });
 
-  if (!updated) {
-    throw notFound(
-      'INVITATION_NOT_REVOCABLE',
-      'No s’ha trobat una invitació pendent per revocar en aquesta campanya.'
-    );
-  }
-
-  await recordAuditLog(db, {
-    actorUserId: gmCtx.user.id,
-    campaignId: campaign.id,
-    action: 'player_invitation.revoked',
-    targetType: 'player_invitation',
-    targetId: updated.id,
+    return row;
   });
 
   return updated;
@@ -536,6 +544,7 @@ export async function acceptPlayerInvitation(
 
       await recordAuditLog(tx, {
         actorUserId: createdUser.id,
+        actorMemberId: member.id,
         campaignId: row.campaign.id,
         action: 'player_invitation.accepted_register',
         targetType: 'campaign_member',
@@ -616,6 +625,7 @@ export async function acceptPlayerInvitation(
 
       await recordAuditLog(tx, {
         actorUserId: userRow.id,
+        actorMemberId: member.id,
         campaignId: row.campaign.id,
         action: 'player_invitation.accepted_login',
         targetType: 'campaign_member',

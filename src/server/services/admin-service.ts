@@ -34,27 +34,31 @@ export async function createGmInvitation(
   const rawToken = generateSecureToken();
   const tokenHash = hashToken(rawToken);
 
-  const [created] = await db
-    .insert(gmInvitations)
-    .values({
-      tokenHash,
-      email,
-      note,
-      invitedByUserId: adminCtx.user.id,
-    })
-    .returning({
-      id: gmInvitations.id,
-      email: gmInvitations.email,
-      note: gmInvitations.note,
-      createdAt: gmInvitations.createdAt,
+  const created = await db.transaction(async (tx) => {
+    const [row] = await tx
+      .insert(gmInvitations)
+      .values({
+        tokenHash,
+        email,
+        note,
+        invitedByUserId: adminCtx.user.id,
+      })
+      .returning({
+        id: gmInvitations.id,
+        email: gmInvitations.email,
+        note: gmInvitations.note,
+        createdAt: gmInvitations.createdAt,
+      });
+
+    await recordAuditLog(tx, {
+      actorUserId: adminCtx.user.id,
+      action: 'admin.gm_invitation.created',
+      targetType: 'gm_invitation',
+      targetId: row.id,
+      metadata: { email: row.email },
     });
 
-  await recordAuditLog(db, {
-    actorUserId: adminCtx.user.id,
-    action: 'admin.gm_invitation.created',
-    targetType: 'gm_invitation',
-    targetId: created.id,
-    metadata: { email: created.email },
+    return row;
   });
 
   return {
@@ -87,35 +91,39 @@ export async function revokeGmInvitation(
 ) {
   const adminCtx = assertAdmin(ctx);
 
-  const [updated] = await db
-    .update(gmInvitations)
-    .set({ revokedAt: new Date() })
-    .where(
-      and(
-        eq(gmInvitations.id, invitationId),
-        isNull(gmInvitations.usedAt),
-        isNull(gmInvitations.revokedAt)
+  const updated = await db.transaction(async (tx) => {
+    const [row] = await tx
+      .update(gmInvitations)
+      .set({ revokedAt: new Date() })
+      .where(
+        and(
+          eq(gmInvitations.id, invitationId),
+          isNull(gmInvitations.usedAt),
+          isNull(gmInvitations.revokedAt)
+        )
       )
-    )
-    .returning({
-      id: gmInvitations.id,
-      email: gmInvitations.email,
-      revokedAt: gmInvitations.revokedAt,
+      .returning({
+        id: gmInvitations.id,
+        email: gmInvitations.email,
+        revokedAt: gmInvitations.revokedAt,
+      });
+
+    if (!row) {
+      throw notFound(
+        'GM_INVITATION_NOT_REVOCABLE',
+        'No s’ha trobat una invitació pendent amb aquest identificador.'
+      );
+    }
+
+    await recordAuditLog(tx, {
+      actorUserId: adminCtx.user.id,
+      action: 'admin.gm_invitation.revoked',
+      targetType: 'gm_invitation',
+      targetId: row.id,
+      metadata: { email: row.email },
     });
 
-  if (!updated) {
-    throw notFound(
-      'GM_INVITATION_NOT_REVOCABLE',
-      'No s’ha trobat una invitació pendent amb aquest identificador.'
-    );
-  }
-
-  await recordAuditLog(db, {
-    actorUserId: adminCtx.user.id,
-    action: 'admin.gm_invitation.revoked',
-    targetType: 'gm_invitation',
-    targetId: updated.id,
-    metadata: { email: updated.email },
+    return row;
   });
 
   return updated;

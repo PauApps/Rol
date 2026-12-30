@@ -1048,6 +1048,8 @@ export const updateCharacterRequestSchema = z
       .max(MAX_OFFICIAL_LEVEL_2014)
       .optional(),
     expectedUpdatedAt: z.string().trim().min(1).max(40).optional(),
+    reason: z.string().trim().max(500).optional(),
+    sessionRef: z.string().trim().max(120).optional(),
   })
   .strict();
 
@@ -1074,6 +1076,8 @@ export const characterRestRequestSchema = z.discriminatedUnion('restType', [
       restType: z.literal('short'),
       hitDiceToSpend: z.array(spendHitDieRequestSchema).max(4).optional(),
       expectedUpdatedAt: z.string().trim().min(1).max(40).optional(),
+      reason: z.string().trim().max(500).optional(),
+      sessionRef: z.string().trim().max(120).optional(),
     })
     .strict(),
   z
@@ -1082,6 +1086,8 @@ export const characterRestRequestSchema = z.discriminatedUnion('restType', [
       includeDawnResources: z.boolean().optional(),
       hitDiceToRecover: hitDiceRecoveryMapSchema.optional(),
       expectedUpdatedAt: z.string().trim().min(1).max(40).optional(),
+      reason: z.string().trim().max(500).optional(),
+      sessionRef: z.string().trim().max(120).optional(),
     })
     .strict(),
 ]);
@@ -1125,6 +1131,8 @@ export const customFieldCreateSchema = z
     value: customFieldValueSchema.default(null),
     visibility: z.enum(CUSTOM_FIELD_VISIBILITIES).default('public'),
     playerEditable: z.boolean().default(false),
+    reason: z.string().trim().max(500).optional(),
+    sessionRef: z.string().trim().max(120).optional(),
   })
   .strict();
 
@@ -1138,6 +1146,8 @@ export const customFieldUpdateSchema = z
     value: customFieldValueSchema.optional(),
     visibility: z.enum(CUSTOM_FIELD_VISIBILITIES).optional(),
     playerEditable: z.boolean().optional(),
+    reason: z.string().trim().max(500).optional(),
+    sessionRef: z.string().trim().max(120).optional(),
   })
   .strict();
 
@@ -1146,6 +1156,8 @@ export type CustomFieldUpdateInput = z.infer<typeof customFieldUpdateSchema>;
 export const customFieldDeleteSchema = z
   .object({
     key: z.string().trim().min(1, 'La clau és obligatòria.').max(60),
+    reason: z.string().trim().max(500).optional(),
+    sessionRef: z.string().trim().max(120).optional(),
   })
   .strict();
 
@@ -1166,6 +1178,8 @@ export const copyCharacterRequestSchema = z
         storyAndAppearance: z.boolean().default(false),
       })
       .strict(),
+    reason: z.string().trim().max(500).optional(),
+    sessionRef: z.string().trim().max(120).optional(),
   })
   .strict();
 

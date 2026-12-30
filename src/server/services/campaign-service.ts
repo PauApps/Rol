@@ -56,37 +56,41 @@ export async function createCampaign(
     throw badRequest('INVALID_GAME_SYSTEM', 'El sistema de rol seleccionat no és disponible.');
   }
 
-  if (gmCtx.user.maxCampaigns !== null) {
-    const [{ count }] = await db
-      .select({ count: sql<number>`count(*)::int` })
-      .from(campaigns)
-      .where(and(eq(campaigns.gmUserId, gmCtx.user.id), isNull(campaigns.deletedAt)));
+  const created = await db.transaction(async (tx) => {
+    if (gmCtx.user.maxCampaigns !== null) {
+      const [{ count }] = await tx
+        .select({ count: sql<number>`count(*)::int` })
+        .from(campaigns)
+        .where(and(eq(campaigns.gmUserId, gmCtx.user.id), isNull(campaigns.deletedAt)));
 
-    if (count >= gmCtx.user.maxCampaigns) {
-      throw forbidden(
-        'CAMPAIGN_LIMIT_REACHED',
-        'Has assolit el límit de campanyes actives permès per al teu compte.'
-      );
+      if (count >= gmCtx.user.maxCampaigns) {
+        throw forbidden(
+          'CAMPAIGN_LIMIT_REACHED',
+          'Has assolit el límit de campanyes actives permès per al teu compte.'
+        );
+      }
     }
-  }
 
-  const [created] = await db
-    .insert(campaigns)
-    .values({
-      gmUserId: gmCtx.user.id,
-      systemId: system.id,
-      name,
-      status: 'active',
-    })
-    .returning();
+    const [inserted] = await tx
+      .insert(campaigns)
+      .values({
+        gmUserId: gmCtx.user.id,
+        systemId: system.id,
+        name,
+        status: 'active',
+      })
+      .returning();
 
-  await recordAuditLog(db, {
-    actorUserId: gmCtx.user.id,
-    campaignId: created.id,
-    action: 'campaign.created',
-    targetType: 'campaign',
-    targetId: created.id,
-    metadata: { name: created.name, systemId: created.systemId },
+    await recordAuditLog(tx, {
+      actorUserId: gmCtx.user.id,
+      campaignId: inserted.id,
+      action: 'campaign.created',
+      targetType: 'campaign',
+      targetId: inserted.id,
+      metadata: { name: inserted.name, systemId: inserted.systemId },
+    });
+
+    return inserted;
   });
 
   return created;
@@ -337,6 +341,7 @@ const SHARED_PLAYER_AUDIT_ACTIONS = new Set([
   'player_identity.linked_existing_account',
   'character.base_created',
   'character.updated',
+  'character.leveled_up',
 ]);
 
 export async function getCampaignDetail(
@@ -505,29 +510,33 @@ export async function updateCampaignCharacterRules(
       ? input.virtualDiceEnabled
       : campaign.virtualDiceEnabled;
 
-  const [updated] = await db
-    .update(campaigns)
-    .set({
-      creationConfig: nextCreationConfig,
-      maxCharactersPerPlayer: nextLimit,
-      virtualDiceEnabled: nextVirtualDice,
-      updatedAt: new Date(),
-    })
-    .where(eq(campaigns.id, campaign.id))
-    .returning();
+  const updated = await db.transaction(async (tx) => {
+    const [row] = await tx
+      .update(campaigns)
+      .set({
+        creationConfig: nextCreationConfig,
+        maxCharactersPerPlayer: nextLimit,
+        virtualDiceEnabled: nextVirtualDice,
+        updatedAt: new Date(),
+      })
+      .where(eq(campaigns.id, campaign.id))
+      .returning();
 
-  await recordAuditLog(db, {
-    actorUserId: gmCtx.user.id,
-    campaignId: updated.id,
-    action: 'campaign.creation_config_updated',
-    targetType: 'campaign',
-    targetId: updated.id,
-    metadata: {
-      freedomMode: nextCreationConfig.freedomMode,
-      startingLevel: nextCreationConfig.startingLevel,
-      maxCharactersPerPlayer: nextLimit,
-      virtualDiceEnabled: nextVirtualDice,
-    },
+    await recordAuditLog(tx, {
+      actorUserId: gmCtx.user.id,
+      campaignId: row.id,
+      action: 'campaign.creation_config_updated',
+      targetType: 'campaign',
+      targetId: row.id,
+      metadata: {
+        freedomMode: nextCreationConfig.freedomMode,
+        startingLevel: nextCreationConfig.startingLevel,
+        maxCharactersPerPlayer: nextLimit,
+        virtualDiceEnabled: nextVirtualDice,
+      },
+    });
+
+    return row;
   });
 
   return {
@@ -557,28 +566,32 @@ export async function updateCampaign(
     input.description !== undefined ? input.description.trim() : campaign.description;
   const nextStatus = input.status ?? campaign.status;
 
-  const [updated] = await db
-    .update(campaigns)
-    .set({
-      name: nextName,
-      description: nextDescription,
-      status: nextStatus,
-      updatedAt: new Date(),
-    })
-    .where(eq(campaigns.id, campaign.id))
-    .returning();
+  const updated = await db.transaction(async (tx) => {
+    const [row] = await tx
+      .update(campaigns)
+      .set({
+        name: nextName,
+        description: nextDescription,
+        status: nextStatus,
+        updatedAt: new Date(),
+      })
+      .where(eq(campaigns.id, campaign.id))
+      .returning();
 
-  await recordAuditLog(db, {
-    actorUserId: gmCtx.user.id,
-    campaignId: updated.id,
-    action: 'campaign.updated',
-    targetType: 'campaign',
-    targetId: updated.id,
-    metadata: {
-      previousStatus: campaign.status,
-      newStatus: updated.status,
-      name: updated.name,
-    },
+    await recordAuditLog(tx, {
+      actorUserId: gmCtx.user.id,
+      campaignId: row.id,
+      action: 'campaign.updated',
+      targetType: 'campaign',
+      targetId: row.id,
+      metadata: {
+        previousStatus: campaign.status,
+        newStatus: row.status,
+        name: row.name,
+      },
+    });
+
+    return row;
   });
 
   return updated;
@@ -594,23 +607,27 @@ export async function trashCampaign(
   const now = new Date();
   const purgeEligibleAt = new Date(now.getTime() + TRASH_RETENTION_DAYS * 24 * 60 * 60 * 1000);
 
-  const [trashed] = await db
-    .update(campaigns)
-    .set({
-      deletedAt: now,
-      purgeEligibleAt,
-      updatedAt: now,
-    })
-    .where(eq(campaigns.id, campaign.id))
-    .returning();
+  const trashed = await db.transaction(async (tx) => {
+    const [row] = await tx
+      .update(campaigns)
+      .set({
+        deletedAt: now,
+        purgeEligibleAt,
+        updatedAt: now,
+      })
+      .where(eq(campaigns.id, campaign.id))
+      .returning();
 
-  await recordAuditLog(db, {
-    actorUserId: gmCtx.user.id,
-    campaignId: trashed.id,
-    action: 'campaign.trashed',
-    targetType: 'campaign',
-    targetId: trashed.id,
-    metadata: { purgeEligibleAt: purgeEligibleAt.toISOString() },
+    await recordAuditLog(tx, {
+      actorUserId: gmCtx.user.id,
+      campaignId: row.id,
+      action: 'campaign.trashed',
+      targetType: 'campaign',
+      targetId: row.id,
+      metadata: { purgeEligibleAt: purgeEligibleAt.toISOString() },
+    });
+
+    return row;
   });
 
   return trashed;
@@ -636,22 +653,26 @@ export async function restoreCampaign(
     );
   }
 
-  const [restored] = await db
-    .update(campaigns)
-    .set({
-      deletedAt: null,
-      purgeEligibleAt: null,
-      updatedAt: new Date(),
-    })
-    .where(eq(campaigns.id, campaign.id))
-    .returning();
+  const restored = await db.transaction(async (tx) => {
+    const [row] = await tx
+      .update(campaigns)
+      .set({
+        deletedAt: null,
+        purgeEligibleAt: null,
+        updatedAt: new Date(),
+      })
+      .where(eq(campaigns.id, campaign.id))
+      .returning();
 
-  await recordAuditLog(db, {
-    actorUserId: gmCtx.user.id,
-    campaignId: restored.id,
-    action: 'campaign.restored',
-    targetType: 'campaign',
-    targetId: restored.id,
+    await recordAuditLog(tx, {
+      actorUserId: gmCtx.user.id,
+      campaignId: row.id,
+      action: 'campaign.restored',
+      targetType: 'campaign',
+      targetId: row.id,
+    });
+
+    return row;
   });
 
   return restored;

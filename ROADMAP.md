@@ -35,10 +35,11 @@ Basat en la metodologia incremental de [DOCUMENT_MESTRE.md](./DOCUMENT_MESTRE.md
   - **Camps personalitzats** (`POST/PATCH/DELETE .../custom-fields`) retrocompatibles amb escalars *legacy*, tipus validats (`text`, `textarea`, `number`, `boolean`), visibilitat (`public`/`gm_only`), permisos d’edició granulars i bloqueig de noms oficials duplicats.
   - **Còpia selectiva entre campanyes** (`POST .../copy`) excloent automàticament PE, nivell actual, inventari, monedes, recursos consumits, historial de sessions, camps personalitzats i notes del GM, i validant les regles de creació i límits de la campanya de destinació.
 
-## Fase 4 — Historial, auditories de fitxa i biblioteca de manuals
+## Fase 4 — Historial, auditories de fitxa i biblioteca de manuals *(En curs — Increment 4A completat)*
 
-- Enregistrament detallat a `character_revisions`, consulta d’historial i recuperació no destructiva de versions anteriors.
-- Biblioteca de manuals i PDFs amb `StorageProvider` (local / S3-compatible), permisos per manual i cercador per paraules amb número de pàgina.
+- **Increment 4A *(Completat)*:** Registre transaccional agrupat a `character_revisions` (creació, modificació, pujada de nivell, canvi de propietari, descansos, camps personalitzats i còpia selectiva) amb autoria `userId`/`memberId`, agrupació per `$operation` per reconstruir estats coherents sense migracions SQL, consolidació transaccional d’`audit_logs` amb accions específiques (`character.leveled_up` i `character.owner_changed`), i preservació d’autoria en vincular o fusionar convidats.
+- **Increment 4B *(Pendent)*:** Consulta d’historial, recuperació no destructiva de versions anteriors i millora de la interfície d’activitat.
+- **Increments 4C–4D *(Pendents)*:** Biblioteca de manuals i PDFs amb `StorageProvider` (local / S3-compatible), permisos per manual i cercador per paraules amb número de pàgina.
 
 ## Fase 5 — Funcionalitats ampliades i desplegament a producció
 

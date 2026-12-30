@@ -46,7 +46,27 @@ import { getGameSystem } from '@/domain/systems/registry';
 import { assertCampaignAccess, type CampaignAccessResult } from '../auth/policies';
 import type { AuthContext } from '../auth/session';
 import { recordAuditLog } from './audit-service';
+import {
+  buildInitialCharacterDiffs,
+  computeCharacterStateDiffs,
+  recordCharacterRevisionBatch,
+  type CharacterRevisionOperation,
+} from './character-revision-service';
 import { ensureRegisteredCampaignMembership } from './player-invitation-service';
+
+function resolveCampaignActorIds(
+  ctx: AuthContext | null,
+  access: CampaignAccessResult
+): { userId: string | null; memberId: string | null } {
+  if (!ctx) return { userId: null, memberId: null };
+  if (ctx.kind === 'guest') {
+    return { userId: null, memberId: access.member?.id ?? ctx.member.id };
+  }
+  return {
+    userId: ctx.user.id,
+    memberId: access.accessRole === 'gm' ? null : (access.member?.id ?? null),
+  };
+}
 
 export {
   DEFAULT_PLAYER_EDITABLE_FIELDS,
@@ -71,6 +91,8 @@ export interface CreateCharacterInput {
   customFields?: Record<string, unknown>;
   gmNotes?: string;
   fieldPermissions?: CharacterFieldPermissions;
+  reason?: string;
+  sessionRef?: string;
 }
 
 export interface UpdateCharacterBaseInput {
@@ -83,6 +105,8 @@ export interface UpdateCharacterBaseInput {
   memberId?: string | null;
   expectedCurrentLevel?: number;
   expectedUpdatedAt?: string;
+  reason?: string;
+  sessionRef?: string;
 }
 
 function cloneJsonObject<T extends Record<string, unknown>>(obj: T): T {
@@ -475,7 +499,16 @@ async function insertPreparedCharacterInTx(
   ctx: AuthContext | null,
   prepared: PreparedCharacterBaseWrite,
   resolvedMemberId: string | null,
-  allowOverride: boolean
+  allowOverride: boolean,
+  revisionOptions?: {
+    operation?: Extract<
+      CharacterRevisionOperation,
+      'character.base_created' | 'character.copied_from_campaign'
+    >;
+    reason?: string | null;
+    sessionRef?: string | null;
+    metadata?: Record<string, unknown>;
+  }
 ) {
   // Server-side enforcement of per-player character limit
   if (resolvedMemberId !== null && access.campaign.maxCharactersPerPlayer !== null) {
@@ -497,6 +530,7 @@ async function insertPreparedCharacterInTx(
     }
   }
 
+  const actor = resolveCampaignActorIds(ctx, access);
   const now = new Date();
   const [inserted] = await tx
     .insert(characters)
@@ -510,15 +544,37 @@ async function insertPreparedCharacterInTx(
       customFields: prepared.cleanCustomFields,
       fieldPermissions: prepared.normalizedPermissions,
       gmNotes: prepared.gmNotes,
-      createdByUserId: ctx?.kind === 'user' ? ctx.user.id : null,
+      createdByUserId: actor.userId,
       createdAt: now,
       updatedAt: now,
     })
     .returning();
 
+  const initialDiffs = buildInitialCharacterDiffs({
+    name: inserted.name,
+    memberId: inserted.memberId,
+    sheetData: prepared.validatedSheet,
+    customFields: prepared.cleanCustomFields,
+    fieldPermissions: prepared.normalizedPermissions,
+    gmNotes: prepared.gmNotes,
+  });
+
+  const revisionBatch = await recordCharacterRevisionBatch(tx, {
+    characterId: inserted.id,
+    campaignId: access.campaign.id,
+    changedByUserId: actor.userId,
+    changedByMemberId: actor.memberId,
+    operation: revisionOptions?.operation ?? 'character.base_created',
+    diffs: initialDiffs,
+    reason: revisionOptions?.reason,
+    sessionRef: revisionOptions?.sessionRef,
+    createdAt: now,
+    metadata: revisionOptions?.metadata,
+  });
+
   await recordAuditLog(tx, {
-    actorUserId: ctx?.kind === 'user' ? ctx.user.id : null,
-    actorMemberId: ctx?.kind === 'guest' ? ctx.member.id : null,
+    actorUserId: actor.userId,
+    actorMemberId: actor.memberId,
     campaignId: access.campaign.id,
     action: 'character.base_created',
     targetType: 'character',
@@ -528,6 +584,8 @@ async function insertPreparedCharacterInTx(
       systemId: inserted.systemId,
       schemaVersion: inserted.schemaVersion,
       startingLevel: prepared.startingLevel,
+      memberId: resolvedMemberId,
+      batchId: revisionBatch.batchId,
     },
   });
 
@@ -610,7 +668,11 @@ export async function createCharacterBase(
       resolvedMemberId = access.member!.id;
     }
 
-    return insertPreparedCharacterInTx(tx, access, ctx, prepared, resolvedMemberId, allowOverride);
+    return insertPreparedCharacterInTx(tx, access, ctx, prepared, resolvedMemberId, allowOverride, {
+      operation: 'character.base_created',
+      reason: input.reason,
+      sessionRef: input.sessionRef,
+    });
   });
 
   return formatCreatedCharacterResponse(created, prepared, isGm);
@@ -1006,21 +1068,106 @@ export async function updateCharacterBase(
       );
     }
 
+    const actor = resolveCampaignActorIds(ctx, access);
+    const diffs = computeCharacterStateDiffs(
+      {
+        name: existing.name,
+        memberId: existing.memberId,
+        sheetData: existingNormalized,
+        customFields: existing.customFields,
+        fieldPermissions: perms,
+        gmNotes: existing.gmNotes,
+      },
+      {
+        name: nextName,
+        memberId: nextMemberId,
+        sheetData: validatedSheet,
+        customFields: nextCustomFields,
+        fieldPermissions: nextFieldPermissions,
+        gmNotes: nextGmNotes,
+      }
+    );
+
+    const isLevelUp = nextTotalLevel > currentTotalLevel;
+    const isOwnerChanged = existing.memberId !== nextMemberId;
+    const onlyOwnerChanged = isOwnerChanged && diffs.every((d) => d.fieldPath === 'memberId');
+    const primaryOperation: CharacterRevisionOperation = isLevelUp
+      ? 'character.leveled_up'
+      : onlyOwnerChanged
+        ? 'character.owner_changed'
+        : 'character.updated';
+
+    const revisionBatch = await recordCharacterRevisionBatch(tx, {
+      characterId: existing.id,
+      campaignId: access.campaign.id,
+      changedByUserId: actor.userId,
+      changedByMemberId: actor.memberId,
+      operation: primaryOperation,
+      diffs,
+      reason: patch.reason,
+      sessionRef: patch.sessionRef,
+      createdAt: nextUpdatedAt,
+      metadata: isLevelUp
+        ? { previousLevel: currentTotalLevel, newLevel: nextTotalLevel }
+        : undefined,
+    });
+
+    const actualChangedFields =
+      diffs.length > 0 ? revisionBatch.changedFields : Array.from(new Set(changedFields));
+
+    if (isOwnerChanged) {
+      await recordAuditLog(tx, {
+        actorUserId: actor.userId,
+        actorMemberId: actor.memberId,
+        campaignId: access.campaign.id,
+        action: 'character.owner_changed',
+        targetType: 'character',
+        targetId: existing.id,
+        metadata: {
+          batchId: revisionBatch.batchId,
+          previousMemberId: existing.memberId,
+          newMemberId: nextMemberId,
+        },
+      });
+    }
+
+    if (isLevelUp) {
+      await recordAuditLog(tx, {
+        actorUserId: actor.userId,
+        actorMemberId: actor.memberId,
+        campaignId: access.campaign.id,
+        action: 'character.leveled_up',
+        targetType: 'character',
+        targetId: existing.id,
+        metadata: {
+          batchId: revisionBatch.batchId,
+          previousLevel: currentTotalLevel,
+          newLevel: nextTotalLevel,
+          changedFields: actualChangedFields,
+        },
+      });
+    }
+
+    if (!isLevelUp && (!isOwnerChanged || !onlyOwnerChanged)) {
+      await recordAuditLog(tx, {
+        actorUserId: actor.userId,
+        actorMemberId: actor.memberId,
+        campaignId: access.campaign.id,
+        action: 'character.updated',
+        targetType: 'character',
+        targetId: existing.id,
+        metadata: {
+          batchId: revisionBatch.batchId,
+          changedFields: actualChangedFields,
+        },
+      });
+    }
+
     return {
       existingId: existing.id,
-      changedFields: Array.from(new Set(changedFields)),
+      changedFields: actualChangedFields,
       extraWarnings,
     };
-  });
-
-  await recordAuditLog(db, {
-    actorUserId: ctx?.kind === 'user' ? ctx.user.id : null,
-    actorMemberId: ctx?.kind === 'guest' ? ctx.member.id : null,
-    campaignId: access.campaign.id,
-    action: 'character.updated',
-    targetType: 'character',
-    targetId: txResult.existingId,
-    metadata: { changedFields: txResult.changedFields },
   });
 
   const updatedCharacter = await getCampaignCharacter(db, ctx, campaignId, txResult.existingId);
@@ -1074,18 +1221,21 @@ export async function deleteCampaignCharacter(
     );
   }
 
-  await db
-    .delete(characters)
-    .where(and(eq(characters.id, existing.id), eq(characters.campaignId, access.campaign.id)));
+  const actor = resolveCampaignActorIds(ctx, access);
+  await db.transaction(async (tx) => {
+    await tx
+      .delete(characters)
+      .where(and(eq(characters.id, existing.id), eq(characters.campaignId, access.campaign.id)));
 
-  await recordAuditLog(db, {
-    actorUserId: ctx?.kind === 'user' ? ctx.user.id : null,
-    actorMemberId: ctx?.kind === 'guest' ? ctx.member.id : null,
-    campaignId: access.campaign.id,
-    action: 'character.deleted',
-    targetType: 'character',
-    targetId: existing.id,
-    metadata: { name: existing.name, memberId: existing.memberId },
+    await recordAuditLog(tx, {
+      actorUserId: actor.userId,
+      actorMemberId: actor.memberId,
+      campaignId: access.campaign.id,
+      action: 'character.deleted',
+      targetType: 'character',
+      targetId: existing.id,
+      metadata: { name: existing.name, memberId: existing.memberId },
+    });
   });
 
   return {
@@ -1200,20 +1350,59 @@ export async function applyCharacterRest(
       );
     }
 
+    const validatedSheet = sheetCheck.data as Dnd5e2014SheetData;
+    const actor = resolveCampaignActorIds(ctx, access);
+    const restAction = input.restType === 'short' ? 'character.short_rest' : 'character.long_rest';
+    const diffs = computeCharacterStateDiffs(
+      {
+        name: existing.name,
+        memberId: existing.memberId,
+        sheetData: existingNormalized,
+        customFields: existing.customFields,
+        fieldPermissions: perms,
+        gmNotes: existing.gmNotes,
+      },
+      {
+        name: existing.name,
+        memberId: existing.memberId,
+        sheetData: validatedSheet,
+        customFields: existing.customFields,
+        fieldPermissions: perms,
+        gmNotes: existing.gmNotes,
+      }
+    );
+
+    const revisionBatch = await recordCharacterRevisionBatch(tx, {
+      characterId: existing.id,
+      campaignId: access.campaign.id,
+      changedByUserId: actor.userId,
+      changedByMemberId: actor.memberId,
+      operation: restAction,
+      diffs,
+      reason: input.reason,
+      sessionRef: input.sessionRef,
+      createdAt: nextUpdatedAt,
+      metadata: { restType: input.restType },
+    });
+
+    await recordAuditLog(tx, {
+      actorUserId: actor.userId,
+      actorMemberId: actor.memberId,
+      campaignId: access.campaign.id,
+      action: restAction,
+      targetType: 'character',
+      targetId: existing.id,
+      metadata: {
+        restType: input.restType,
+        batchId: revisionBatch.batchId,
+        summary: restResult.summary,
+      },
+    });
+
     return {
       existingId: existing.id,
       summary: restResult.summary,
     };
-  });
-
-  await recordAuditLog(db, {
-    actorUserId: ctx?.kind === 'user' ? ctx.user.id : null,
-    actorMemberId: ctx?.kind === 'guest' ? ctx.member.id : null,
-    campaignId: access.campaign.id,
-    action: input.restType === 'short' ? 'character.short_rest' : 'character.long_rest',
-    targetType: 'character',
-    targetId: txResult.existingId,
-    metadata: { restType: input.restType, summary: txResult.summary },
   });
 
   const character = await getCampaignCharacter(db, ctx, campaignId, txResult.existingId);
@@ -1334,6 +1523,50 @@ export async function upsertCharacterCustomField(
         .set({ customFields: nextCustomFields, updatedAt: nextUpdatedAt })
         .where(and(eq(characters.id, existing.id), eq(characters.campaignId, access.campaign.id)));
 
+      const actor = resolveCampaignActorIds(ctx, access);
+      const existingNormalized = normalizeDnd5e2014Sheet(existing.sheetData, existing.name);
+      const diffs = computeCharacterStateDiffs(
+        {
+          name: existing.name,
+          memberId: existing.memberId,
+          sheetData: existingNormalized,
+          customFields: existing.customFields,
+          fieldPermissions: perms,
+          gmNotes: existing.gmNotes,
+        },
+        {
+          name: existing.name,
+          memberId: existing.memberId,
+          sheetData: existingNormalized,
+          customFields: nextCustomFields,
+          fieldPermissions: perms,
+          gmNotes: existing.gmNotes,
+        }
+      );
+
+      const revisionBatch = await recordCharacterRevisionBatch(tx, {
+        characterId: existing.id,
+        campaignId: access.campaign.id,
+        changedByUserId: actor.userId,
+        changedByMemberId: actor.memberId,
+        operation: 'character.custom_field_created',
+        diffs,
+        reason: createInput.reason,
+        sessionRef: createInput.sessionRef,
+        createdAt: nextUpdatedAt,
+        metadata: { key },
+      });
+
+      await recordAuditLog(tx, {
+        actorUserId: actor.userId,
+        actorMemberId: actor.memberId,
+        campaignId: access.campaign.id,
+        action: 'character.custom_field_created',
+        targetType: 'character',
+        targetId: existing.id,
+        metadata: { key, batchId: revisionBatch.batchId },
+      });
+
       return { existingId: existing.id, key, action: 'character.custom_field_created' as const };
     }
 
@@ -1449,17 +1682,51 @@ export async function upsertCharacterCustomField(
       .set({ customFields: nextCustomFields, updatedAt: nextUpdatedAt })
       .where(and(eq(characters.id, existing.id), eq(characters.campaignId, access.campaign.id)));
 
-    return { existingId: existing.id, key, action: 'character.custom_field_updated' as const };
-  });
+    const actor = resolveCampaignActorIds(ctx, access);
+    const existingNormalized = normalizeDnd5e2014Sheet(existing.sheetData, existing.name);
+    const diffs = computeCharacterStateDiffs(
+      {
+        name: existing.name,
+        memberId: existing.memberId,
+        sheetData: existingNormalized,
+        customFields: existing.customFields,
+        fieldPermissions: perms,
+        gmNotes: existing.gmNotes,
+      },
+      {
+        name: existing.name,
+        memberId: existing.memberId,
+        sheetData: existingNormalized,
+        customFields: nextCustomFields,
+        fieldPermissions: perms,
+        gmNotes: existing.gmNotes,
+      }
+    );
 
-  await recordAuditLog(db, {
-    actorUserId: ctx?.kind === 'user' ? ctx.user.id : null,
-    actorMemberId: ctx?.kind === 'guest' ? ctx.member.id : null,
-    campaignId: access.campaign.id,
-    action: txResult.action,
-    targetType: 'character',
-    targetId: txResult.existingId,
-    metadata: { key: txResult.key },
+    const revisionBatch = await recordCharacterRevisionBatch(tx, {
+      characterId: existing.id,
+      campaignId: access.campaign.id,
+      changedByUserId: actor.userId,
+      changedByMemberId: actor.memberId,
+      operation: 'character.custom_field_updated',
+      diffs,
+      reason: updateInput.reason,
+      sessionRef: updateInput.sessionRef,
+      createdAt: nextUpdatedAt,
+      metadata: { key },
+    });
+
+    await recordAuditLog(tx, {
+      actorUserId: actor.userId,
+      actorMemberId: actor.memberId,
+      campaignId: access.campaign.id,
+      action: 'character.custom_field_updated',
+      targetType: 'character',
+      targetId: existing.id,
+      metadata: { key, batchId: revisionBatch.batchId },
+    });
+
+    return { existingId: existing.id, key, action: 'character.custom_field_updated' as const };
   });
 
   return getCampaignCharacter(db, ctx, campaignId, txResult.existingId);
@@ -1508,17 +1775,50 @@ export async function deleteCharacterCustomField(
       .set({ customFields: nextCustomFields, updatedAt: nextUpdatedAt })
       .where(and(eq(characters.id, existing.id), eq(characters.campaignId, access.campaign.id)));
 
-    return { existingId: existing.id, key };
-  });
+    const actor = resolveCampaignActorIds(ctx, access);
+    const perms = normalizeFieldPermissions(existing.fieldPermissions);
+    const existingNormalized = normalizeDnd5e2014Sheet(existing.sheetData, existing.name);
+    const diffs = computeCharacterStateDiffs(
+      {
+        name: existing.name,
+        memberId: existing.memberId,
+        sheetData: existingNormalized,
+        customFields: existing.customFields,
+        fieldPermissions: perms,
+        gmNotes: existing.gmNotes,
+      },
+      {
+        name: existing.name,
+        memberId: existing.memberId,
+        sheetData: existingNormalized,
+        customFields: nextCustomFields,
+        fieldPermissions: perms,
+        gmNotes: existing.gmNotes,
+      }
+    );
 
-  await recordAuditLog(db, {
-    actorUserId: ctx?.kind === 'user' ? ctx.user.id : null,
-    actorMemberId: ctx?.kind === 'guest' ? ctx.member.id : null,
-    campaignId: access.campaign.id,
-    action: 'character.custom_field_deleted',
-    targetType: 'character',
-    targetId: txResult.existingId,
-    metadata: { key: txResult.key },
+    const revisionBatch = await recordCharacterRevisionBatch(tx, {
+      characterId: existing.id,
+      campaignId: access.campaign.id,
+      changedByUserId: actor.userId,
+      changedByMemberId: actor.memberId,
+      operation: 'character.custom_field_deleted',
+      diffs,
+      createdAt: nextUpdatedAt,
+      metadata: { key },
+    });
+
+    await recordAuditLog(tx, {
+      actorUserId: actor.userId,
+      actorMemberId: actor.memberId,
+      campaignId: access.campaign.id,
+      action: 'character.custom_field_deleted',
+      targetType: 'character',
+      targetId: existing.id,
+      metadata: { key, batchId: revisionBatch.batchId },
+    });
+
+    return { existingId: existing.id, key };
   });
 
   return getCampaignCharacter(db, ctx, campaignId, txResult.existingId);
@@ -1740,18 +2040,29 @@ export async function copyCharacterToCampaign(
       };
     }
 
+    const targetActor = resolveCampaignActorIds(ctx, targetAccess);
     const inserted = await insertPreparedCharacterInTx(
       tx,
       targetAccess,
       ctx,
       prepared,
       resolvedTargetMemberId,
-      allowOverride
+      allowOverride,
+      {
+        operation: 'character.copied_from_campaign',
+        reason: input.reason,
+        sessionRef: input.sessionRef,
+        metadata: {
+          sourceCampaignId,
+          sourceCharacterId,
+          copiedSections,
+        },
+      }
     );
 
     await recordAuditLog(tx, {
-      actorUserId: ctx?.kind === 'user' ? ctx.user.id : null,
-      actorMemberId: ctx?.kind === 'guest' ? ctx.member.id : null,
+      actorUserId: targetActor.userId,
+      actorMemberId: targetActor.memberId,
       campaignId: input.targetCampaignId,
       action: 'character.copied_from_campaign',
       targetType: 'character',

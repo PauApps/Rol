@@ -52,14 +52,18 @@ export async function loginWithPassword(
     throw forbidden('ACCOUNT_DISABLED', 'El teu compte està desactivat.');
   }
 
-  const session = await createSessionForUser(db, userRow.id);
+  const session = await db.transaction(async (tx) => {
+    const createdSession = await createSessionForUser(tx, userRow.id);
 
-  await recordAuditLog(db, {
-    actorUserId: userRow.id,
-    action: 'auth.login',
-    targetType: 'user',
-    targetId: userRow.id,
-    metadata: { role: userRow.role },
+    await recordAuditLog(tx, {
+      actorUserId: userRow.id,
+      action: 'auth.login',
+      targetType: 'user',
+      targetId: userRow.id,
+      metadata: { role: userRow.role },
+    });
+
+    return createdSession;
   });
 
   return {
@@ -81,15 +85,17 @@ export async function logoutSession(db: AppDatabase, ctx: AuthContext | null): P
     return;
   }
 
-  await revokeSessionById(db, ctx.sessionId);
+  await db.transaction(async (tx) => {
+    await revokeSessionById(tx, ctx.sessionId);
 
-  await recordAuditLog(db, {
-    actorUserId: ctx.kind === 'user' ? ctx.user.id : null,
-    actorMemberId: ctx.kind === 'guest' ? ctx.member.id : null,
-    campaignId: ctx.kind === 'guest' ? ctx.member.campaignId : null,
-    action: 'auth.logout',
-    targetType: 'session',
-    targetId: ctx.sessionId,
+    await recordAuditLog(tx, {
+      actorUserId: ctx.kind === 'user' ? ctx.user.id : null,
+      actorMemberId: ctx.kind === 'guest' ? ctx.member.id : null,
+      campaignId: ctx.kind === 'guest' ? ctx.member.campaignId : null,
+      action: 'auth.logout',
+      targetType: 'session',
+      targetId: ctx.sessionId,
+    });
   });
 }
 

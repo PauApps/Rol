@@ -18,6 +18,7 @@ import {
 } from '../auth/session';
 import { recordAuditLog } from './audit-service';
 import { normalizeEmail, type SafeUserSummary } from './auth-service';
+import { recordCharacterRevisionBatch } from './character-revision-service';
 
 export interface LinkIdentityResult {
   user: SafeUserSummary;
@@ -138,8 +139,23 @@ export async function linkGuestToNewAccount(
         )
       );
 
+    await tx
+      .update(characterRevisions)
+      .set({
+        changedByUserId: sql`COALESCE(${characterRevisions.changedByUserId}, ${createdUser.id}::uuid)`,
+      })
+      .where(eq(characterRevisions.changedByMemberId, guestRow.member.id));
+
+    await tx
+      .update(auditLogs)
+      .set({
+        actorUserId: sql`COALESCE(${auditLogs.actorUserId}, ${createdUser.id}::uuid)`,
+      })
+      .where(eq(auditLogs.actorMemberId, guestRow.member.id));
+
     await recordAuditLog(tx, {
       actorUserId: createdUser.id,
+      actorMemberId: guestRow.member.id,
       campaignId: guestRow.campaign.id,
       action: 'player_identity.linked_new_account',
       targetType: 'campaign_member',
@@ -272,6 +288,20 @@ export async function linkGuestToExistingAccount(
         .where(eq(campaignMembers.id, guestRow.member.id));
 
       await tx
+        .update(characterRevisions)
+        .set({
+          changedByUserId: sql`COALESCE(${characterRevisions.changedByUserId}, ${targetUser.id}::uuid)`,
+        })
+        .where(eq(characterRevisions.changedByMemberId, guestRow.member.id));
+
+      await tx
+        .update(auditLogs)
+        .set({
+          actorUserId: sql`COALESCE(${auditLogs.actorUserId}, ${targetUser.id}::uuid)`,
+        })
+        .where(eq(auditLogs.actorMemberId, guestRow.member.id));
+
+      await tx
         .update(playerInvitations)
         .set({ revokedAt: new Date() })
         .where(
@@ -317,26 +347,73 @@ export async function linkGuestToExistingAccount(
         }
       }
 
-      // Move characters and historical references before removing redundant guest member row
-      await tx
-        .update(characters)
-        .set({ memberId: existingMembership.id, updatedAt: new Date() })
+      // Lock and transfer guest-owned characters and preserve all historical authorship before deleting the redundant guest member row
+      const guestCharacters = await tx
+        .select({ id: characters.id, updatedAt: characters.updatedAt })
+        .from(characters)
         .where(
           and(
             eq(characters.campaignId, guestRow.campaign.id),
             eq(characters.memberId, guestRow.member.id)
           )
-        );
+        )
+        .for('update');
 
       await tx
         .update(characterRevisions)
-        .set({ changedByMemberId: existingMembership.id })
+        .set({
+          changedByMemberId: existingMembership.id,
+          changedByUserId: sql`COALESCE(${characterRevisions.changedByUserId}, ${targetUser.id}::uuid)`,
+        })
         .where(eq(characterRevisions.changedByMemberId, guestRow.member.id));
 
       await tx
         .update(auditLogs)
-        .set({ actorMemberId: existingMembership.id })
+        .set({
+          actorMemberId: existingMembership.id,
+          actorUserId: sql`COALESCE(${auditLogs.actorUserId}, ${targetUser.id}::uuid)`,
+        })
         .where(eq(auditLogs.actorMemberId, guestRow.member.id));
+
+      for (const char of guestCharacters) {
+        const nextUpdatedAt = new Date(Math.max(Date.now(), char.updatedAt.getTime() + 1));
+        await tx
+          .update(characters)
+          .set({ memberId: existingMembership.id, updatedAt: nextUpdatedAt })
+          .where(eq(characters.id, char.id));
+
+        const revisionBatch = await recordCharacterRevisionBatch(tx, {
+          characterId: char.id,
+          campaignId: guestRow.campaign.id,
+          changedByUserId: targetUser.id,
+          changedByMemberId: existingMembership.id,
+          operation: 'character.owner_changed',
+          diffs: [
+            {
+              fieldPath: 'memberId',
+              previousValue: guestRow.member.id,
+              newValue: existingMembership.id,
+            },
+          ],
+          reason: 'Fusió d’identitat de convidat a compte registrat',
+          createdAt: nextUpdatedAt,
+        });
+
+        await recordAuditLog(tx, {
+          actorUserId: targetUser.id,
+          actorMemberId: existingMembership.id,
+          campaignId: guestRow.campaign.id,
+          action: 'character.owner_changed',
+          targetType: 'character',
+          targetId: char.id,
+          metadata: {
+            batchId: revisionBatch.batchId,
+            previousMemberId: guestRow.member.id,
+            newMemberId: existingMembership.id,
+            reason: 'identity_merge',
+          },
+        });
+      }
 
       await tx
         .update(playerInvitations)
@@ -355,6 +432,7 @@ export async function linkGuestToExistingAccount(
 
     await recordAuditLog(tx, {
       actorUserId: targetUser.id,
+      actorMemberId: finalMemberId,
       campaignId: guestRow.campaign.id,
       action: 'player_identity.linked_existing_account',
       targetType: 'campaign_member',
