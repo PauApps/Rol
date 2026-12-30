@@ -79,15 +79,30 @@
 
 ---
 
-## 4. Proves executades i resultats reals
+## 4. Revisió correctiva — Fals positiu `409 STALE_REST_STATE` per precisió de microsegons a `updated_at`
+
+### Causa arrel reproduïda
+1. **Truncament de microsegons de PostgreSQL `timestamptz` a mil·lisegons de JS `Date`:** en PostgreSQL natiu (p. ex. Neon a producció), `characters.updated_at` generat per `DEFAULT now()` desa precisió de microsegons (`2026-12-30 11:20:00.123456+00`). Quan `node-pg` / Drizzle llegeix la fila com a `Date`, V8 trunca els sub-mil·lisegons (`2026-12-30T11:20:00.123Z`). La comprovació JS `expectedUpdatedAt` passava, però l’`UPDATE` SQL comparava `eq(characters.updatedAt, existing.updatedAt)` (`.123456` vs `.123000`), retornava `0` files i llançava `409 STALE_REST_STATE` («S’ha detectat una actualització concurrent sobre aquest personatge. Torna a intentar el descans.»). *(A PGlite WASM `now()` acabava en `.000`, per això no havia aparegut abans.)*
+2. **Remuntatge prematur de `RestModal`:** `CharacterSheetClient.tsx` usava `key={`rest-${restModalType}-${character.id}-${character.updatedAt}`}`, cosa que desmuntava i remuntava el modal en actualitzar `character.updatedAt` després d’un descans o d’un `onSyncFromServer()`, esborrant el resum de recursos recuperats o el missatge d’error.
+
+### Correcció aplicada (sense relaxar `FOR UPDATE` ni la concurrència)
+- **`src/server/services/character-service.ts`:**
+  - Afegits `matchesExpectedUpdatedAt()` (valida i compara timestamps en mil·lisegons) i `matchesCurrentUpdatedAtSql()` (`date_trunc('milliseconds', characters.updated_at) = date_trunc('milliseconds', ...)`), aplicats tant a `applyCharacterRest` com a `updateCharacterBase`. Es mantenen intactes `db.transaction`, `SELECT ... FOR UPDATE` i l’avenç monòton de `updatedAt` (`>= +1 ms`).
+  - `createCharacterBase` passa explícitament `createdAt: now, updatedAt: now` (alineats a mil·lisegons) en inserir nous personatges.
+- **`src/components/characters/CharacterSheetClient.tsx`:** `key={`rest-${restModalType}-${character.id}`}` perquè `<RestModal>` conservi `appliedSummary` i els missatges d’error mentre la fitxa i el seu `updatedAt` se sincronitzen en segon pla.
+- **`tests/phase3c4-rests-dice-custom-copy.test.ts`:** afegida prova de regressió per a timestamps amb microsegons (`.123456+00` i `.999999+00`), descansos consecutius, concurrència real (`Promise.allSettled`: exactament 1 èxit i 1 `409 STALE_REST_STATE`) i modificació externa seguida de reintent sincronitzat.
+
+---
+
+## 5. Proves executades i resultats reals
 
 1. `npm.cmd run typecheck` → **0 errors (`ExitCode = 0`)**.
-2. `npm.cmd test` *(executat en aquest equip amb màscara d’afinitat CPU `0xF3` segons `PHASE_3C_3_PGLITE_TEST_FIX.md`)* → **15 fitxers passats (15/15), 54 proves passades (54/54) (`ExitCode = 0`, `59.63s`)**, incloent la nova suite `tests/phase3c4-rests-dice-custom-copy.test.ts` (domini pur, integració real en PGlite i renderització SSR).
+2. `npm.cmd test` *(executat en aquest equip amb màscara d’afinitat CPU `0xF3` segons `PHASE_3C_3_PGLITE_TEST_FIX.md`)* → **15 fitxers passats (15/15), 55 proves passades (55/55) (`ExitCode = 0`, `59.22s`)**, incloent la prova de regressió de microsegons i concurrència real a `tests/phase3c4-rests-dice-custom-copy.test.ts`.
 3. `npm.cmd run build` → **Next.js 16.4.6 (Turbopack) compilat correctament (`ExitCode = 0`)** amb les 4 noves rutes API registrades.
 
 ---
 
-## 5. Limitacions pendents
+## 6. Limitacions pendents
 
 - **Nivell de cansament (*exhaustion*):** el model `Dnd5e2014SheetData` actual no inclou un camp `exhaustionLevel` (s’ha evitat alterar l’esquema `.strict()` existent per no trencar compatibilitat). El modal de descans llarg ho indica explícitament; si s’hi vol donar suport, requerirà una ampliació dedicada del model de domini.
 - **Historial de dau virtual no persistent:** les tirades es perden en recarregar la pàgina (per disseny, sense persistència innecessària en aquesta fase).

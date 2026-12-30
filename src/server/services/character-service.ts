@@ -88,6 +88,33 @@ function cloneJsonObject<T extends Record<string, unknown>>(obj: T): T {
   return JSON.parse(JSON.stringify(obj ?? {})) as T;
 }
 
+/**
+ * Compares a DB `updated_at` timestamp (JS Date, millisecond precision) against the
+ * client-supplied `expectedUpdatedAt` ISO string. Rejects malformed timestamps cleanly.
+ */
+function matchesExpectedUpdatedAt(dbDate: Date, expectedIso: string): boolean {
+  const expectedMs = Date.parse(expectedIso);
+  if (!Number.isFinite(expectedMs)) {
+    throw badRequest(
+      'INVALID_EXPECTED_UPDATED_AT',
+      'El marcador temporal del personatge no és vàlid.'
+    );
+  }
+  return dbDate.getTime() === expectedMs;
+}
+
+/**
+ * Compares PostgreSQL `characters.updated_at` against a JS `Date` truncated to
+ * milliseconds. PostgreSQL `DEFAULT now()` stores microsecond precision (e.g. `.123456Z`),
+ * whereas `node-pg` / JS `Date` truncates sub-millisecond digits (`.123Z`). Using
+ * `date_trunc('milliseconds', ...)` avoids false-positive `409` conflicts while keeping
+ * full optimistic-concurrency protection (every write advances `updated_at` by >= 1 ms).
+ */
+function matchesCurrentUpdatedAtSql(existingUpdatedAt: Date) {
+  const existingIso = existingUpdatedAt.toISOString();
+  return sql`date_trunc('milliseconds', ${characters.updatedAt}) = date_trunc('milliseconds', ${existingIso}::timestamptz)`;
+}
+
 function deleteNestedDottedPath(target: Record<string, unknown>, dottedPath: string): void {
   const segments = dottedPath.split('.').filter(Boolean);
   if (segments.length === 0) return;
@@ -480,6 +507,7 @@ export async function createCharacterBase(
       }
     }
 
+    const now = new Date();
     const [inserted] = await tx
       .insert(characters)
       .values({
@@ -493,6 +521,8 @@ export async function createCharacterBase(
         fieldPermissions: normalizedPermissions,
         gmNotes,
         createdByUserId: ctx?.kind === 'user' ? ctx.user.id : null,
+        createdAt: now,
+        updatedAt: now,
       })
       .returning();
 
@@ -601,7 +631,7 @@ export async function updateCharacterBase(
 
     if (
       patch.expectedUpdatedAt !== undefined &&
-      existing.updatedAt.toISOString() !== patch.expectedUpdatedAt
+      !matchesExpectedUpdatedAt(existing.updatedAt, patch.expectedUpdatedAt)
     ) {
       throw conflict(
         'STALE_LEVEL_UP_STATE',
@@ -920,7 +950,7 @@ export async function updateCharacterBase(
         and(
           eq(characters.id, existing.id),
           eq(characters.campaignId, access.campaign.id),
-          eq(characters.updatedAt, existing.updatedAt)
+          matchesCurrentUpdatedAtSql(existing.updatedAt)
         )
       )
       .returning({ id: characters.id });
@@ -1060,7 +1090,7 @@ export async function applyCharacterRest(
 
     if (
       input.expectedUpdatedAt !== undefined &&
-      existing.updatedAt.toISOString() !== input.expectedUpdatedAt
+      !matchesExpectedUpdatedAt(existing.updatedAt, input.expectedUpdatedAt)
     ) {
       throw conflict(
         'STALE_REST_STATE',
@@ -1114,7 +1144,7 @@ export async function applyCharacterRest(
         and(
           eq(characters.id, existing.id),
           eq(characters.campaignId, access.campaign.id),
-          eq(characters.updatedAt, existing.updatedAt)
+          matchesCurrentUpdatedAtSql(existing.updatedAt)
         )
       )
       .returning({ id: characters.id });

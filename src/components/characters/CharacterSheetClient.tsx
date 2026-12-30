@@ -372,7 +372,7 @@ export function CharacterSheetClient({
       {/* Modal de descans curt / llarg */}
       {access.canEdit && restModalType && (
         <RestModal
-          key={`rest-${restModalType}-${character.id}-${character.updatedAt}`}
+          key={`rest-${restModalType}-${character.id}`}
           open={Boolean(restModalType)}
           restType={restModalType}
           campaignId={campaign.id}

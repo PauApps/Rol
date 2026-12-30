@@ -1,6 +1,7 @@
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
+import { sql } from 'drizzle-orm';
 import { createTestDb } from '@/db';
 import {
   buildSelectiveCharacterCopyPatch,
@@ -838,6 +839,124 @@ describe('Fase 3 (Increment 3C.4): Descansos, dau virtual, camps personalitzats 
       );
       expect(copyHtml).toContain('Copiar configuració a una altra campanya');
       expect(copyHtml).toContain('No es copien automàticament');
+    } finally {
+      await close();
+    }
+  });
+
+  it('gestiona descansos consecutius amb timestamps de microsegons de PostgreSQL i bloqueja modificacions concurrents reals', async () => {
+    const { db, close } = await createTestDb();
+    try {
+      const admin = await bootstrapAdmin(db);
+      const gm = await createInvitedGm(db, admin.ctx, 'gm.micros@rol.test', 'GM Micros');
+      const camp = await createCampaign(db, gm.ctx, {
+        name: 'Campanya Microsegons',
+        systemId: 'dnd5e-2014',
+      });
+
+      const created = await createCharacterBase(db, gm.ctx, camp.id, {
+        name: 'Thalindra',
+        sheetData: {
+          raceAndClass: { race: 'Humà', classes: [{ classId: 'fighter', level: 4 }] },
+          abilities: { str: 16, dex: 12, con: 14, int: 10, wis: 10, cha: 10 },
+          hitPoints: { max: 36, current: 12, temporary: 4, hitDiceUsed: 0, hitDiceUsedByDie: {} },
+          resourceUsage: { 'class:fighter:second_wind': 1, 'class:fighter:action_surge': 1 },
+        },
+      });
+
+      // 1. Simula `DEFAULT now()` de PostgreSQL natiu (microsegons no zero: .123456+00)
+      await db.execute(
+        sql`UPDATE characters SET updated_at = '2026-12-30 11:20:00.123456+00'::timestamptz WHERE id = ${created.id}`
+      );
+      const loadedMicros = await getCampaignCharacter(db, gm.ctx, camp.id, created.id);
+      expect(loadedMicros.updatedAt.toISOString()).toBe('2026-12-30T11:20:00.123Z');
+
+      // Descans curt amb despesa d'1 dau de cop: no ha de fallar amb fals 409 STALE_REST_STATE
+      const shortAfterMicros = await applyCharacterRest(db, gm.ctx, camp.id, created.id, {
+        restType: 'short',
+        hitDiceToSpend: [{ dieSize: 10, count: 1, rolls: [6] }],
+        expectedUpdatedAt: loadedMicros.updatedAt.toISOString(),
+      });
+      expect(shortAfterMicros.summary).toMatchObject({
+        hitDiceSpent: 1,
+        hpRestored: 8, // 6 + 2 CON
+        newCurrentHp: 20,
+      });
+      expect(shortAfterMicros.character.updatedAt.getTime()).toBeGreaterThan(
+        loadedMicros.updatedAt.getTime()
+      );
+
+      // 2. Cas límit .999999+00 seguit de descans llarg
+      await db.execute(
+        sql`UPDATE characters SET updated_at = '2026-12-30 11:25:00.999999+00'::timestamptz WHERE id = ${created.id}`
+      );
+      const loadedBoundary = await getCampaignCharacter(db, gm.ctx, camp.id, created.id);
+      expect(loadedBoundary.updatedAt.toISOString()).toBe('2026-12-30T11:25:00.999Z');
+
+      const longAfterBoundary = await applyCharacterRest(db, gm.ctx, camp.id, created.id, {
+        restType: 'long',
+        expectedUpdatedAt: loadedBoundary.updatedAt.toISOString(),
+      });
+      expect(longAfterBoundary.summary).toMatchObject({
+        newCurrentHp: 36,
+        temporaryHpCleared: 4,
+        hitDiceRecovered: 1,
+      });
+      expect(longAfterBoundary.character.updatedAt.getTime()).toBeGreaterThan(
+        loadedBoundary.updatedAt.getTime()
+      );
+
+      // 3. Prepara estat per a concurrència real (2 descansos curts simultanis sobre el mateix timestamp)
+      const preRace = await updateCharacterBase(db, gm.ctx, camp.id, created.id, {
+        sheetPatch: {
+          hitPoints: { current: 10, hitDiceUsed: 0, hitDiceUsedByDie: {} },
+          resourceUsage: { 'class:fighter:second_wind': 1 },
+        },
+      });
+
+      const [resA, resB] = await Promise.allSettled([
+        applyCharacterRest(db, gm.ctx, camp.id, created.id, {
+          restType: 'short',
+          hitDiceToSpend: [{ dieSize: 10, count: 1, rolls: [5] }],
+          expectedUpdatedAt: preRace.updatedAt.toISOString(),
+        }),
+        applyCharacterRest(db, gm.ctx, camp.id, created.id, {
+          restType: 'short',
+          hitDiceToSpend: [{ dieSize: 10, count: 1, rolls: [5] }],
+          expectedUpdatedAt: preRace.updatedAt.toISOString(),
+        }),
+      ]);
+
+      const fulfilled = [resA, resB].filter((r) => r.status === 'fulfilled');
+      const rejected = [resA, resB].filter((r) => r.status === 'rejected');
+      expect(fulfilled).toHaveLength(1);
+      expect(rejected).toHaveLength(1);
+      expect((rejected[0] as PromiseRejectedResult).reason).toMatchObject({
+        status: 409,
+        code: 'STALE_REST_STATE',
+      });
+
+      const postRace = await getCampaignCharacter(db, gm.ctx, camp.id, created.id);
+      const postRaceSheet = postRace.sheetData as Dnd5e2014SheetData;
+      expect(postRaceSheet.hitPoints.current).toBe(17); // 10 + (5 + 2 CON), aplicat una sola vegada
+      expect(postRaceSheet.hitPoints.hitDiceUsed).toBe(1);
+
+      // 4. Modificació real entre càrrega i descans -> 409 STALE_REST_STATE; reintent sincronitzat -> èxit
+      const afterExternalEdit = await updateCharacterBase(db, gm.ctx, camp.id, created.id, {
+        sheetPatch: { generalInfo: { age: '31 anys' } },
+      });
+      await expect(
+        applyCharacterRest(db, gm.ctx, camp.id, created.id, {
+          restType: 'long',
+          expectedUpdatedAt: postRace.updatedAt.toISOString(),
+        })
+      ).rejects.toMatchObject({ status: 409, code: 'STALE_REST_STATE' });
+
+      const retrySynced = await applyCharacterRest(db, gm.ctx, camp.id, created.id, {
+        restType: 'long',
+        expectedUpdatedAt: afterExternalEdit.updatedAt.toISOString(),
+      });
+      expect(retrySynced.summary.newCurrentHp).toBe(36);
     } finally {
       await close();
     }
