@@ -126,6 +126,12 @@ export interface CharacterSheetRecord {
   fieldPermissions?: NormalizedCharacterFieldPermissions;
 }
 
+export interface CopyTargetCampaignOption {
+  id: string;
+  name: string;
+  roleInCampaign: 'gm' | 'player' | 'guest';
+}
+
 export interface CharacterCampaignContext {
   id: string;
   name: string;
@@ -135,6 +141,7 @@ export interface CharacterCampaignContext {
   canManage: boolean;
   accessRole: 'gm' | 'player' | 'guest';
   members?: ReadonlyArray<{ id: string; displayName: string }>;
+  copyTargetCampaigns?: ReadonlyArray<CopyTargetCampaignOption>;
 }
 
 export interface CharacterSheetDraft {

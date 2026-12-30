@@ -27,3 +27,5 @@ export * from './permissions';
 export * from './rests';
 export * from './creation-validator';
 export * from './progression';
+export * from './custom-fields';
+export * from './character-copy';

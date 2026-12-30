@@ -15,7 +15,14 @@ import {
   type AbilityKey,
   type SkillId,
 } from './catalog';
-import type { RollMode } from './dice';
+import {
+  SUPPORTED_VIRTUAL_DICE_SIDES,
+  type RollMode,
+} from './dice';
+import {
+  CUSTOM_FIELD_TYPES,
+  CUSTOM_FIELD_VISIBILITIES,
+} from './custom-fields';
 import {
   ATTACK_ENTRY_KINDS,
   HIT_DIE_KEYS,
@@ -1009,6 +1016,126 @@ export const updateCharacterRequestSchema = z
     expectedUpdatedAt: z.string().trim().min(1).max(40).optional(),
   })
   .strict();
+
+const spendHitDieRequestSchema = z
+  .object({
+    dieSize: z.union([z.literal(6), z.literal(8), z.literal(10), z.literal(12)]),
+    count: z.number().int().min(1).max(20),
+    rolls: z.array(z.number().int().min(1).max(12)).max(20).optional(),
+  })
+  .strict();
+
+const hitDiceRecoveryMapSchema = z
+  .object({
+    d6: z.number().int().min(0).max(20).optional(),
+    d8: z.number().int().min(0).max(20).optional(),
+    d10: z.number().int().min(0).max(20).optional(),
+    d12: z.number().int().min(0).max(20).optional(),
+  })
+  .strict();
+
+export const characterRestRequestSchema = z.discriminatedUnion('restType', [
+  z
+    .object({
+      restType: z.literal('short'),
+      hitDiceToSpend: z.array(spendHitDieRequestSchema).max(4).optional(),
+      expectedUpdatedAt: z.string().trim().min(1).max(40).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      restType: z.literal('long'),
+      includeDawnResources: z.boolean().optional(),
+      hitDiceToRecover: hitDiceRecoveryMapSchema.optional(),
+      expectedUpdatedAt: z.string().trim().min(1).max(40).optional(),
+    })
+    .strict(),
+]);
+
+export type CharacterRestRequestInput = z.infer<typeof characterRestRequestSchema>;
+
+const supportedDieSidesSchema = z.union([
+  z.literal(SUPPORTED_VIRTUAL_DICE_SIDES[0]),
+  z.literal(SUPPORTED_VIRTUAL_DICE_SIDES[1]),
+  z.literal(SUPPORTED_VIRTUAL_DICE_SIDES[2]),
+  z.literal(SUPPORTED_VIRTUAL_DICE_SIDES[3]),
+  z.literal(SUPPORTED_VIRTUAL_DICE_SIDES[4]),
+  z.literal(SUPPORTED_VIRTUAL_DICE_SIDES[5]),
+]);
+
+export const virtualDiceRollRequestSchema = z
+  .object({
+    dieSides: supportedDieSidesSchema,
+    count: z.number().int().min(1).max(20).default(1),
+    modifier: z.number().int().min(-100).max(100).default(0),
+    mode: z.enum(['disadvantage', 'normal', 'advantage']).default('normal'),
+    checkType: z.enum(['ability', 'skill', 'saving_throw', 'attack', 'initiative']).optional(),
+    label: z.string().trim().max(120).optional(),
+  })
+  .strict();
+
+export type VirtualDiceRollRequestInput = z.infer<typeof virtualDiceRollRequestSchema>;
+
+const customFieldValueSchema = z.union([
+  z.string().max(2000),
+  z.number().finite().min(-1_000_000).max(1_000_000),
+  z.boolean(),
+  z.null(),
+]);
+
+export const customFieldCreateSchema = z
+  .object({
+    key: z.string().trim().min(1, 'La clau és obligatòria.').max(60),
+    label: z.string().trim().min(1, 'L’etiqueta és obligatòria.').max(120),
+    type: z.enum(CUSTOM_FIELD_TYPES),
+    value: customFieldValueSchema.default(null),
+    visibility: z.enum(CUSTOM_FIELD_VISIBILITIES).default('public'),
+    playerEditable: z.boolean().default(false),
+  })
+  .strict();
+
+export type CustomFieldCreateInput = z.infer<typeof customFieldCreateSchema>;
+
+export const customFieldUpdateSchema = z
+  .object({
+    key: z.string().trim().min(1, 'La clau és obligatòria.').max(60),
+    label: z.string().trim().min(1).max(120).optional(),
+    type: z.enum(CUSTOM_FIELD_TYPES).optional(),
+    value: customFieldValueSchema.optional(),
+    visibility: z.enum(CUSTOM_FIELD_VISIBILITIES).optional(),
+    playerEditable: z.boolean().optional(),
+  })
+  .strict();
+
+export type CustomFieldUpdateInput = z.infer<typeof customFieldUpdateSchema>;
+
+export const customFieldDeleteSchema = z
+  .object({
+    key: z.string().trim().min(1, 'La clau és obligatòria.').max(60),
+  })
+  .strict();
+
+export type CustomFieldDeleteInput = z.infer<typeof customFieldDeleteSchema>;
+
+export const copyCharacterRequestSchema = z
+  .object({
+    targetCampaignId: z.string().uuid('Identificador de campanya de destinació no vàlid.'),
+    targetName: z.string().trim().min(1).max(100).optional(),
+    overrideLimit: z.boolean().optional(),
+    sections: z
+      .object({
+        identity: z.boolean().default(true),
+        raceAndSubrace: z.boolean().default(true),
+        initialClass: z.boolean().default(true),
+        background: z.boolean().default(true),
+        abilities: z.boolean().default(true),
+        storyAndAppearance: z.boolean().default(false),
+      })
+      .strict(),
+  })
+  .strict();
+
+export type CopyCharacterRequestInput = z.infer<typeof copyCharacterRequestSchema>;
 
 function applyNumericMapPatch<TKey extends string>(
   current: Record<string, number>,

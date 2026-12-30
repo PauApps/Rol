@@ -1,3 +1,4 @@
+import { randomInt, randomUUID } from 'node:crypto';
 import { and, desc, eq, sql } from 'drizzle-orm';
 import { campaignMembers, characters } from '@/db/schema';
 import type { AppDatabase } from '@/db/types';
@@ -7,24 +8,39 @@ import {
   DEFAULT_PLAYER_EDITABLE_FIELDS,
   PROTECTED_OFFICIAL_CALCULATION_PATHS,
   buildEmptySheetFromPatch,
+  buildLongRestPatch,
+  buildSelectiveCharacterCopyPatch,
+  buildShortRestPatch,
   calculateTotalLevel,
+  canPlayerEditCustomField,
   computeDnd5e2014Sheet,
   dnd5e2014SheetPatchSchema,
   dnd5e2014SheetSchema,
   evaluateLevelUpEligibility,
   evaluatePlayerFieldAccess,
+  executeVirtualDiceRoll,
   extractProtectedPathsFromCreationPatch,
   extractTouchedPathsFromSheetPatch,
+  isStructuredCustomField,
   mergeDnd5e2014SheetPatch,
   normalizeDnd5e2014Sheet,
   normalizeFieldPermissions,
+  sanitizeCustomFieldsForViewer,
   validateCharacterAgainstCampaignConfig,
+  validateCustomFieldKey,
+  validateCustomFieldValueForType,
   validateMulticlassPrerequisites,
   type CharacterFieldPermissions,
+  type CharacterRestRequestInput,
+  type CopyCharacterRequestInput,
+  type CustomFieldCreateInput,
+  type CustomFieldUpdateInput,
   type Dnd5e2014SheetData,
   type Dnd5e2014SheetPatchInput,
   type Dnd5e2014SheetPatchOutput,
   type NormalizedCharacterFieldPermissions,
+  type StructuredCustomFieldEntry,
+  type VirtualDiceRollRequestInput,
 } from '@/domain/systems/dnd5e-2014';
 import { getGameSystem } from '@/domain/systems/registry';
 import { assertCampaignAccess } from '../auth/policies';
@@ -272,9 +288,10 @@ export async function getCampaignCharacter(
     };
   }
 
-  const sanitized = stripGmOnlyFields(normalizedSheet, row.customFields, perms.gmOnlyFields);
+  const sanitizedSheet = stripGmOnlyFields(normalizedSheet, {}, perms.gmOnlyFields).sheetData;
+  const sanitizedCustomFields = sanitizeCustomFieldsForViewer(row.customFields, perms, false);
   // Compute derived snapshot strictly over non-GM visible data
-  const safeSheetForComputation = normalizeDnd5e2014Sheet(sanitized.sheetData, row.name);
+  const safeSheetForComputation = normalizeDnd5e2014Sheet(sanitizedSheet, row.name);
   const isMine = row.memberId === access.member!.id;
 
   return {
@@ -285,9 +302,9 @@ export async function getCampaignCharacter(
     systemId: row.systemId,
     name: row.name,
     schemaVersion: row.schemaVersion,
-    sheetData: sanitized.sheetData,
+    sheetData: sanitizedSheet,
     computed: computeDnd5e2014Sheet(safeSheetForComputation),
-    customFields: sanitized.customFields,
+    customFields: sanitizedCustomFields,
     isMine,
     canEdit: isMine,
     editableFields: isMine ? perms.playerEditableFields : [],
@@ -670,8 +687,7 @@ export async function updateCharacterBase(
         for (const customKey of Object.keys(patch.customFields)) {
           const cleanKey = customKey.trim();
           if (!cleanKey) continue;
-          const decision = evaluatePlayerFieldAccess(`customFields.${cleanKey}`, perms);
-          if (!decision.allowed) {
+          if (!canPlayerEditCustomField(cleanKey, existing.customFields[cleanKey], perms)) {
             throw forbidden(
               'FIELD_EDIT_NOT_AUTHORIZED',
               `No tens permís del GM per modificar el camp personalitzat "${cleanKey}".`
@@ -818,8 +834,21 @@ export async function updateCharacterBase(
       for (const [key, value] of Object.entries(patch.customFields)) {
         const cleanKey = key.trim();
         if (!cleanKey) continue;
+        const existingEntry = nextCustomFields[cleanKey];
         if (value === null || value === undefined) {
-          delete nextCustomFields[cleanKey];
+          if (isStructuredCustomField(existingEntry)) {
+            nextCustomFields[cleanKey] = {
+              ...existingEntry,
+              value: validateCustomFieldValueForType(existingEntry.type, null),
+            };
+          } else {
+            delete nextCustomFields[cleanKey];
+          }
+        } else if (isStructuredCustomField(existingEntry)) {
+          nextCustomFields[cleanKey] = {
+            ...existingEntry,
+            value: validateCustomFieldValueForType(existingEntry.type, value),
+          };
         } else {
           nextCustomFields[cleanKey] = value;
         }
@@ -989,5 +1018,514 @@ export async function deleteCampaignCharacter(
     deleted: true as const,
     id: existing.id,
     name: existing.name,
+  };
+}
+
+function serverSecureRng(): number {
+  return randomInt(0, 1_000_000) / 1_000_000;
+}
+
+/**
+ * Applies a D&D 5e (2014) Short or Long Rest strictly on the server inside a row-locked
+ * transaction (`SELECT ... FOR UPDATE`) with optimistic concurrency (`expectedUpdatedAt`).
+ */
+export async function applyCharacterRest(
+  db: AppDatabase,
+  ctx: AuthContext | null,
+  campaignId: string,
+  characterId: string,
+  input: CharacterRestRequestInput
+) {
+  const access = await assertCampaignAccess(db, ctx, campaignId);
+  const isGm = access.accessRole === 'gm';
+
+  const txResult = await db.transaction(async (tx) => {
+    const [existing] = await tx
+      .select()
+      .from(characters)
+      .where(and(eq(characters.id, characterId), eq(characters.campaignId, access.campaign.id)))
+      .for('update')
+      .limit(1);
+
+    if (!existing) {
+      throw notFound('CHARACTER_NOT_FOUND', 'Personatge no trobat dins d’aquesta campanya.');
+    }
+
+    if (!isGm && existing.memberId !== access.member!.id) {
+      throw forbidden(
+        'CHARACTER_EDIT_FORBIDDEN',
+        'Només pots aplicar descansos al teu propi personatge.'
+      );
+    }
+
+    if (
+      input.expectedUpdatedAt !== undefined &&
+      existing.updatedAt.toISOString() !== input.expectedUpdatedAt
+    ) {
+      throw conflict(
+        'STALE_REST_STATE',
+        'Les dades del personatge han canviat des de l’última càrrega. Recarrega la fitxa abans de fer el descans.'
+      );
+    }
+
+    const perms = normalizeFieldPermissions(existing.fieldPermissions);
+    const existingNormalized = normalizeDnd5e2014Sheet(existing.sheetData, existing.name);
+
+    const restResult =
+      input.restType === 'short'
+        ? buildShortRestPatch(existingNormalized, {
+            hitDiceToSpend: input.hitDiceToSpend,
+            rng: serverSecureRng,
+            permissions: perms,
+            isGm,
+          })
+        : buildLongRestPatch(existingNormalized, {
+            includeDawnResources: input.includeDawnResources,
+            hitDiceToRecover: input.hitDiceToRecover,
+            permissions: perms,
+            isGm,
+          });
+
+    const parsedPatch = dnd5e2014SheetPatchSchema.safeParse(restResult.patch);
+    if (!parsedPatch.success) {
+      throw badRequest(
+        'INVALID_REST_PATCH',
+        parsedPatch.error.issues[0]?.message ?? 'El descans ha generat un estat no vàlid.'
+      );
+    }
+
+    const mergedSheet = mergeDnd5e2014SheetPatch(existingNormalized, parsedPatch.data);
+    const sheetCheck = dnd5e2014SheetSchema.safeParse(mergedSheet);
+    if (!sheetCheck.success) {
+      throw badRequest(
+        'INVALID_CHARACTER_SHEET',
+        sheetCheck.error.issues[0]?.message ?? 'La fitxa resultant del descans no és vàlida.'
+      );
+    }
+
+    const nextUpdatedAt = new Date(Math.max(Date.now(), existing.updatedAt.getTime() + 1));
+    const updatedRows = await tx
+      .update(characters)
+      .set({
+        sheetData: sheetCheck.data as Dnd5e2014SheetData,
+        updatedAt: nextUpdatedAt,
+      })
+      .where(
+        and(
+          eq(characters.id, existing.id),
+          eq(characters.campaignId, access.campaign.id),
+          eq(characters.updatedAt, existing.updatedAt)
+        )
+      )
+      .returning({ id: characters.id });
+
+    if (updatedRows.length === 0) {
+      throw conflict(
+        'STALE_REST_STATE',
+        'S’ha detectat una actualització concurrent sobre aquest personatge. Torna a intentar el descans.'
+      );
+    }
+
+    return {
+      existingId: existing.id,
+      summary: restResult.summary,
+    };
+  });
+
+  await recordAuditLog(db, {
+    actorUserId: ctx?.kind === 'user' ? ctx.user.id : null,
+    actorMemberId: ctx?.kind === 'guest' ? ctx.member.id : null,
+    campaignId: access.campaign.id,
+    action: input.restType === 'short' ? 'character.short_rest' : 'character.long_rest',
+    targetType: 'character',
+    targetId: txResult.existingId,
+    metadata: { restType: input.restType, summary: txResult.summary },
+  });
+
+  const character = await getCampaignCharacter(db, ctx, campaignId, txResult.existingId);
+  return {
+    character,
+    restType: input.restType,
+    summary: txResult.summary,
+  };
+}
+
+/**
+ * Executes a cryptographically random virtual dice roll strictly on the server.
+ * - Requires `campaign.virtualDiceEnabled === true`.
+ * - Never trusts client-provided dice results.
+ * - Never modifies character sheet data.
+ */
+export async function rollCharacterVirtualDice(
+  db: AppDatabase,
+  ctx: AuthContext | null,
+  campaignId: string,
+  characterId: string,
+  input: VirtualDiceRollRequestInput
+) {
+  const access = await assertCampaignAccess(db, ctx, campaignId);
+
+  const [existing] = await db
+    .select({ id: characters.id, name: characters.name })
+    .from(characters)
+    .where(and(eq(characters.id, characterId), eq(characters.campaignId, access.campaign.id)))
+    .limit(1);
+
+  if (!existing) {
+    throw notFound('CHARACTER_NOT_FOUND', 'Personatge no trobat dins d’aquesta campanya.');
+  }
+
+  const result = executeVirtualDiceRoll({
+    virtualDiceEnabled: access.campaign.virtualDiceEnabled,
+    dieSides: input.dieSides,
+    count: input.count,
+    modifier: input.modifier,
+    mode: input.mode,
+    checkType: input.checkType,
+    rng: serverSecureRng,
+  });
+
+  return {
+    roll: {
+      id: randomUUID(),
+      characterId: existing.id,
+      characterName: existing.name,
+      label: input.label?.trim() || null,
+      timestamp: new Date().toISOString(),
+      ...result,
+    },
+  };
+}
+
+/**
+ * Creates or updates a structured custom field in `characters.custom_fields`.
+ * - Only the GM may create fields or modify field definitions (`label`, `type`, `visibility`, `playerEditable`).
+ * - A character owner may ONLY update the `value` of fields explicitly marked editable and visible.
+ */
+export async function upsertCharacterCustomField(
+  db: AppDatabase,
+  ctx: AuthContext | null,
+  campaignId: string,
+  characterId: string,
+  mode: 'create' | 'update',
+  input: CustomFieldCreateInput | CustomFieldUpdateInput
+) {
+  const access = await assertCampaignAccess(db, ctx, campaignId);
+  const isGm = access.accessRole === 'gm';
+
+  const txResult = await db.transaction(async (tx) => {
+    const [existing] = await tx
+      .select()
+      .from(characters)
+      .where(and(eq(characters.id, characterId), eq(characters.campaignId, access.campaign.id)))
+      .for('update')
+      .limit(1);
+
+    if (!existing) {
+      throw notFound('CHARACTER_NOT_FOUND', 'Personatge no trobat dins d’aquesta campanya.');
+    }
+
+    const perms = normalizeFieldPermissions(existing.fieldPermissions);
+    const nextCustomFields = cloneJsonObject(existing.customFields);
+
+    if (mode === 'create') {
+      if (!isGm) {
+        throw forbidden(
+          'GM_ONLY_FIELD_FORBIDDEN',
+          'Només el Director de Joc pot crear camps personalitzats.'
+        );
+      }
+      const createInput = input as CustomFieldCreateInput;
+      const key = validateCustomFieldKey(createInput.key);
+      if (Object.prototype.hasOwnProperty.call(nextCustomFields, key)) {
+        throw conflict(
+          'CUSTOM_FIELD_ALREADY_EXISTS',
+          `Ja existeix un camp personalitzat amb la clau "${key}".`
+        );
+      }
+      const validatedValue = validateCustomFieldValueForType(createInput.type, createInput.value);
+      const entry: StructuredCustomFieldEntry = {
+        _rolField: 1,
+        label: createInput.label.trim(),
+        type: createInput.type,
+        value: validatedValue,
+        visibility: createInput.visibility,
+        playerEditable: createInput.visibility === 'gm_only' ? false : createInput.playerEditable,
+      };
+      nextCustomFields[key] = entry;
+
+      const nextUpdatedAt = new Date(Math.max(Date.now(), existing.updatedAt.getTime() + 1));
+      await tx
+        .update(characters)
+        .set({ customFields: nextCustomFields, updatedAt: nextUpdatedAt })
+        .where(and(eq(characters.id, existing.id), eq(characters.campaignId, access.campaign.id)));
+
+      return { existingId: existing.id, key, action: 'character.custom_field_created' as const };
+    }
+
+    // Update mode
+    const updateInput = input as CustomFieldUpdateInput;
+    const key = updateInput.key.trim();
+    if (!Object.prototype.hasOwnProperty.call(nextCustomFields, key)) {
+      throw notFound('CUSTOM_FIELD_NOT_FOUND', `No existeix cap camp personalitzat "${key}".`);
+    }
+
+    const currentEntry = nextCustomFields[key];
+    const currentIsStructured = isStructuredCustomField(currentEntry);
+
+    if (!isGm) {
+      if (existing.memberId !== access.member!.id) {
+        throw forbidden(
+          'CHARACTER_EDIT_FORBIDDEN',
+          'Només pots editar els camps personalitzats autoritzats del teu propi personatge.'
+        );
+      }
+      if (
+        updateInput.label !== undefined ||
+        updateInput.type !== undefined ||
+        updateInput.visibility !== undefined ||
+        updateInput.playerEditable !== undefined
+      ) {
+        throw forbidden(
+          'GM_ONLY_FIELD_FORBIDDEN',
+          'Només el Director de Joc pot modificar la definició, tipus, visibilitat o permisos d’un camp personalitzat.'
+        );
+      }
+      if (!canPlayerEditCustomField(key, currentEntry, perms)) {
+        throw forbidden(
+          'FIELD_EDIT_NOT_AUTHORIZED',
+          `No tens permís del GM per modificar el camp personalitzat "${key}".`
+        );
+      }
+      const effectiveType = currentIsStructured
+        ? currentEntry.type
+        : typeof currentEntry === 'boolean'
+          ? 'boolean'
+          : typeof currentEntry === 'number'
+            ? 'number'
+            : 'text';
+      const validatedValue = validateCustomFieldValueForType(effectiveType, updateInput.value);
+      if (currentIsStructured) {
+        nextCustomFields[key] = { ...currentEntry, value: validatedValue };
+      } else {
+        nextCustomFields[key] = validatedValue;
+      }
+    } else if (currentIsStructured) {
+      const nextType = updateInput.type ?? currentEntry.type;
+      const nextVisibility = updateInput.visibility ?? currentEntry.visibility;
+      const rawValue = updateInput.value !== undefined ? updateInput.value : currentEntry.value;
+      const nextValue =
+        updateInput.type !== undefined && updateInput.type !== currentEntry.type && updateInput.value === undefined
+          ? nextType === 'boolean'
+            ? false
+            : null
+          : validateCustomFieldValueForType(nextType, rawValue);
+      nextCustomFields[key] = {
+        _rolField: 1,
+        label: updateInput.label !== undefined ? updateInput.label.trim() : currentEntry.label,
+        type: nextType,
+        value: nextValue,
+        visibility: nextVisibility,
+        playerEditable:
+          nextVisibility === 'gm_only'
+            ? false
+            : updateInput.playerEditable !== undefined
+              ? updateInput.playerEditable
+              : currentEntry.playerEditable,
+      };
+    } else {
+      // Promote legacy entry to structured if GM updates definition metadata
+      const wantsDefinition =
+        updateInput.label !== undefined ||
+        updateInput.type !== undefined ||
+        updateInput.visibility !== undefined ||
+        updateInput.playerEditable !== undefined;
+      if (wantsDefinition) {
+        const inferredType =
+          typeof currentEntry === 'boolean'
+            ? 'boolean'
+            : typeof currentEntry === 'number'
+              ? 'number'
+              : 'text';
+        const nextType = updateInput.type ?? inferredType;
+        const nextVisibility = updateInput.visibility ?? 'public';
+        const rawValue = updateInput.value !== undefined ? updateInput.value : currentEntry;
+        const nextValue =
+          updateInput.type !== undefined && updateInput.type !== inferredType && updateInput.value === undefined
+            ? nextType === 'boolean'
+              ? false
+              : null
+            : validateCustomFieldValueForType(nextType, rawValue);
+        nextCustomFields[key] = {
+          _rolField: 1,
+          label: updateInput.label !== undefined ? updateInput.label.trim() : key,
+          type: nextType,
+          value: nextValue,
+          visibility: nextVisibility,
+          playerEditable: nextVisibility === 'gm_only' ? false : (updateInput.playerEditable ?? false),
+        };
+      } else if (updateInput.value !== undefined) {
+        nextCustomFields[key] = updateInput.value;
+      }
+    }
+
+    const nextUpdatedAt = new Date(Math.max(Date.now(), existing.updatedAt.getTime() + 1));
+    await tx
+      .update(characters)
+      .set({ customFields: nextCustomFields, updatedAt: nextUpdatedAt })
+      .where(and(eq(characters.id, existing.id), eq(characters.campaignId, access.campaign.id)));
+
+    return { existingId: existing.id, key, action: 'character.custom_field_updated' as const };
+  });
+
+  await recordAuditLog(db, {
+    actorUserId: ctx?.kind === 'user' ? ctx.user.id : null,
+    actorMemberId: ctx?.kind === 'guest' ? ctx.member.id : null,
+    campaignId: access.campaign.id,
+    action: txResult.action,
+    targetType: 'character',
+    targetId: txResult.existingId,
+    metadata: { key: txResult.key },
+  });
+
+  return getCampaignCharacter(db, ctx, campaignId, txResult.existingId);
+}
+
+/**
+ * Deletes a custom field from `characters.custom_fields`. Exclusively allowed for the GM.
+ */
+export async function deleteCharacterCustomField(
+  db: AppDatabase,
+  ctx: AuthContext | null,
+  campaignId: string,
+  characterId: string,
+  rawKey: string
+) {
+  const access = await assertCampaignAccess(db, ctx, campaignId);
+  if (access.accessRole !== 'gm') {
+    throw forbidden(
+      'GM_ONLY_FIELD_FORBIDDEN',
+      'Només el Director de Joc pot eliminar camps personalitzats.'
+    );
+  }
+
+  const key = rawKey.trim();
+  const txResult = await db.transaction(async (tx) => {
+    const [existing] = await tx
+      .select()
+      .from(characters)
+      .where(and(eq(characters.id, characterId), eq(characters.campaignId, access.campaign.id)))
+      .for('update')
+      .limit(1);
+
+    if (!existing) {
+      throw notFound('CHARACTER_NOT_FOUND', 'Personatge no trobat dins d’aquesta campanya.');
+    }
+
+    const nextCustomFields = cloneJsonObject(existing.customFields);
+    if (!Object.prototype.hasOwnProperty.call(nextCustomFields, key)) {
+      throw notFound('CUSTOM_FIELD_NOT_FOUND', `No existeix cap camp personalitzat "${key}".`);
+    }
+
+    delete nextCustomFields[key];
+    const nextUpdatedAt = new Date(Math.max(Date.now(), existing.updatedAt.getTime() + 1));
+    await tx
+      .update(characters)
+      .set({ customFields: nextCustomFields, updatedAt: nextUpdatedAt })
+      .where(and(eq(characters.id, existing.id), eq(characters.campaignId, access.campaign.id)));
+
+    return { existingId: existing.id, key };
+  });
+
+  await recordAuditLog(db, {
+    actorUserId: ctx?.kind === 'user' ? ctx.user.id : null,
+    actorMemberId: ctx?.kind === 'guest' ? ctx.member.id : null,
+    campaignId: access.campaign.id,
+    action: 'character.custom_field_deleted',
+    targetType: 'character',
+    targetId: txResult.existingId,
+    metadata: { key: txResult.key },
+  });
+
+  return getCampaignCharacter(db, ctx, campaignId, txResult.existingId);
+}
+
+/**
+ * Selectively copies safe base configuration of a character into another authorized campaign
+ * of the same game system. Always validates destination `creationConfig` and player limits.
+ */
+export async function copyCharacterToCampaign(
+  db: AppDatabase,
+  ctx: AuthContext | null,
+  sourceCampaignId: string,
+  sourceCharacterId: string,
+  input: CopyCharacterRequestInput
+) {
+  const sourceAccess = await assertCampaignAccess(db, ctx, sourceCampaignId);
+  const targetAccess = await assertCampaignAccess(db, ctx, input.targetCampaignId);
+
+  if (sourceAccess.campaign.systemId !== targetAccess.campaign.systemId) {
+    throw badRequest(
+      'INCOMPATIBLE_SYSTEM',
+      'Només es pot copiar configuració entre campanyes del mateix sistema de joc.'
+    );
+  }
+
+  const sourceChar = await getCampaignCharacter(db, ctx, sourceCampaignId, sourceCharacterId);
+  if (sourceAccess.accessRole !== 'gm' && !sourceChar.isMine) {
+    throw forbidden(
+      'CHARACTER_COPY_FORBIDDEN',
+      'Només pots copiar el teu propi personatge (o qualsevol si ets el Director de Joc).'
+    );
+  }
+
+  const resolvedName = (
+    input.targetName?.trim() || (input.sections.identity ? sourceChar.name : '')
+  ).trim();
+  if (resolvedName.length < 1 || resolvedName.length > 100) {
+    throw badRequest(
+      'INVALID_CHARACTER_NAME',
+      'Cal indicar un nom vàlid per al personatge a la campanya de destinació.'
+    );
+  }
+
+  const targetCreationConfig = normalizeCampaignCreationConfig(
+    targetAccess.campaign.creationConfig
+  );
+  const safeSourceSheet = normalizeDnd5e2014Sheet(sourceChar.sheetData, sourceChar.name);
+  const copyPatch = buildSelectiveCharacterCopyPatch(
+    safeSourceSheet,
+    targetCreationConfig.startingLevel,
+    input.sections,
+    resolvedName
+  );
+
+  const created = await createCharacterBase(db, ctx, input.targetCampaignId, {
+    name: resolvedName,
+    sheetData: copyPatch,
+    overrideLimit: targetAccess.accessRole === 'gm' ? input.overrideLimit === true : false,
+  });
+
+  await recordAuditLog(db, {
+    actorUserId: ctx?.kind === 'user' ? ctx.user.id : null,
+    actorMemberId: ctx?.kind === 'guest' ? ctx.member.id : null,
+    campaignId: input.targetCampaignId,
+    action: 'character.copied_from_campaign',
+    targetType: 'character',
+    targetId: created.id,
+    metadata: {
+      sourceCampaignId,
+      sourceCharacterId,
+      copiedSections: Object.entries(input.sections)
+        .filter(([, enabled]) => enabled)
+        .map(([key]) => key),
+    },
+  });
+
+  return {
+    character: created,
+    sourceCampaignId,
+    sourceCharacterId,
+    targetCampaignId: input.targetCampaignId,
   };
 }

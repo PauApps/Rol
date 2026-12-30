@@ -9,7 +9,10 @@ import { CharacterGmManageModal } from './CharacterGmManageModal';
 import { CharacterHeader } from './CharacterHeader';
 import { CharacterIdentityConfigModal } from './CharacterIdentityConfigModal';
 import { CharacterTabNav } from './CharacterTabNav';
+import { CopyCharacterModal } from './CopyCharacterModal';
 import { DeleteCharacterModal } from './DeleteCharacterModal';
+import { RestModal } from './RestModal';
+import { VirtualDiceModal, type VirtualDiceHistoryItem } from './VirtualDiceModal';
 import { CombatStatsTab } from './combat/CombatStatsTab';
 import { InventoryTab } from './inventory/InventoryTab';
 import { MagicAndAbilitiesTab } from './magic/MagicAndAbilitiesTab';
@@ -50,6 +53,10 @@ export function CharacterSheetClient({
     Boolean(initialOpenEditModal && initialCharacter.canEdit)
   );
   const [deleteModalOpen, setDeleteModalOpen] = useState(false);
+  const [restModalType, setRestModalType] = useState<'short' | 'long' | null>(null);
+  const [diceModalOpen, setDiceModalOpen] = useState(false);
+  const [diceHistory, setDiceHistory] = useState<VirtualDiceHistoryItem[]>([]);
+  const [copyModalOpen, setCopyModalOpen] = useState(false);
   const inFlightRef = useRef(false);
 
   const access = useMemo(
@@ -162,11 +169,20 @@ export function CharacterSheetClient({
         campaign={campaign}
         access={access}
         draftName={draft.name}
+        hasUnsavedChanges={builtPatch.hasChanges}
         onChangeName={(nextName) =>
           handleUpdateDraft((prev) => ({
             ...prev,
             name: nextName,
           }))
+        }
+        onOpenShortRest={access.canEdit ? () => setRestModalType('short') : undefined}
+        onOpenLongRest={access.canEdit ? () => setRestModalType('long') : undefined}
+        onOpenVirtualDice={campaign.virtualDiceEnabled ? () => setDiceModalOpen(true) : undefined}
+        onOpenCopy={
+          access.canEdit && (campaign.copyTargetCampaigns?.length ?? 0) > 0
+            ? () => setCopyModalOpen(true)
+            : undefined
         }
         onOpenGmManage={campaign.canManage ? () => setGmModalOpen(true) : undefined}
         onOpenIdentityConfig={access.canEdit ? () => setIdentityModalOpen(true) : undefined}
@@ -268,10 +284,19 @@ export function CharacterSheetClient({
         />
       ) : activeTab === 'story' ? (
         <StoryAndJournalTab
+          campaignId={campaign.id}
           character={character}
           draft={draft}
           access={access}
           onUpdateDraft={handleUpdateDraft}
+          onCharacterUpdated={(nextCharacter) => {
+            setCharacter(nextCharacter);
+            if (!builtPatch.hasChanges) {
+              setDraft(createDraftFromCharacter(nextCharacter));
+            }
+            setSaveSuccess('Camps personalitzats actualitzats.');
+            router.refresh();
+          }}
         />
       ) : (
         <ProgressionAndEvolutionTab
@@ -341,6 +366,55 @@ export function CharacterSheetClient({
             router.push(`/campaigns/${campaign.id}`);
             router.refresh();
           }}
+        />
+      )}
+
+      {/* Modal de descans curt / llarg */}
+      {access.canEdit && restModalType && (
+        <RestModal
+          key={`rest-${restModalType}-${character.id}-${character.updatedAt}`}
+          open={Boolean(restModalType)}
+          restType={restModalType}
+          campaignId={campaign.id}
+          character={character}
+          onClose={() => setRestModalType(null)}
+          onApplied={(nextCharacter, appliedType) => {
+            setCharacter(nextCharacter);
+            setDraft(createDraftFromCharacter(nextCharacter));
+            setSaveError(null);
+            setSaveSuccess(
+              appliedType === 'short'
+                ? 'Descans curt aplicat i fitxa sincronitzada.'
+                : 'Descans llarg aplicat i fitxa sincronitzada.'
+            );
+            router.refresh();
+          }}
+          onSyncFromServer={handleSyncFromServer}
+        />
+      )}
+
+      {/* Modal de dau virtual (només si el GM l'ha activat) */}
+      {campaign.virtualDiceEnabled && diceModalOpen && (
+        <VirtualDiceModal
+          open={diceModalOpen}
+          campaignId={campaign.id}
+          character={character}
+          history={diceHistory}
+          onAddHistory={(item) => setDiceHistory((prev) => [item, ...prev].slice(0, 50))}
+          onClearHistory={() => setDiceHistory([])}
+          onClose={() => setDiceModalOpen(false)}
+        />
+      )}
+
+      {/* Modal de còpia selectiva entre campanyes */}
+      {access.canEdit && copyModalOpen && (
+        <CopyCharacterModal
+          key={`copy-${character.id}`}
+          open={copyModalOpen}
+          sourceCampaignId={campaign.id}
+          character={character}
+          targetCampaigns={campaign.copyTargetCampaigns ?? []}
+          onClose={() => setCopyModalOpen(false)}
         />
       )}
     </div>

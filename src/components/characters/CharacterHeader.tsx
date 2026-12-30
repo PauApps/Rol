@@ -3,13 +3,16 @@
 import { useState } from 'react';
 import {
   Check,
+  Copy,
   Dices,
   Footprints,
   Heart,
+  Moon,
   Pencil,
   Shield,
   SlidersHorizontal,
   Sparkles,
+  Sun,
   Swords,
   Trash2,
   X,
@@ -32,7 +35,12 @@ interface CharacterHeaderProps {
   campaign: CharacterCampaignContext;
   access: SheetAccessContext;
   draftName: string;
+  hasUnsavedChanges?: boolean;
   onChangeName: (nextName: string) => void;
+  onOpenShortRest?: () => void;
+  onOpenLongRest?: () => void;
+  onOpenVirtualDice?: () => void;
+  onOpenCopy?: () => void;
   onOpenGmManage?: () => void;
   onOpenIdentityConfig?: () => void;
   onOpenDelete?: () => void;
@@ -43,7 +51,12 @@ export function CharacterHeader({
   campaign,
   access,
   draftName,
+  hasUnsavedChanges = false,
   onChangeName,
+  onOpenShortRest,
+  onOpenLongRest,
+  onOpenVirtualDice,
+  onOpenCopy,
   onOpenGmManage,
   onOpenIdentityConfig,
   onOpenDelete,
@@ -108,9 +121,9 @@ export function CharacterHeader({
               <Badge tone="neutral">Només lectura</Badge>
             )}
             {campaign.virtualDiceEnabled && (
-              <Badge tone="neutral">
+              <Badge tone="gold">
                 <Dices className="h-3 w-3" />
-                Dau virtual actiu (3C.4)
+                Dau virtual actiu
               </Badge>
             )}
           </div>
@@ -206,7 +219,51 @@ export function CharacterHeader({
             </div>
           </div>
 
-          <div className="flex flex-wrap gap-2">
+          <div className="flex flex-wrap justify-end gap-2">
+            {access.canEdit && onOpenShortRest && (
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={hasUnsavedChanges}
+                title={
+                  hasUnsavedChanges
+                    ? 'Desa o descarta els canvis pendents abans de fer un descans.'
+                    : 'Aplicar un descans curt'
+                }
+                onClick={onOpenShortRest}
+              >
+                <Sun className="h-3.5 w-3.5" />
+                Descans curt
+              </Button>
+            )}
+            {access.canEdit && onOpenLongRest && (
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={hasUnsavedChanges}
+                title={
+                  hasUnsavedChanges
+                    ? 'Desa o descarta els canvis pendents abans de fer un descans.'
+                    : 'Aplicar un descans llarg'
+                }
+                onClick={onOpenLongRest}
+              >
+                <Moon className="h-3.5 w-3.5" />
+                Descans llarg
+              </Button>
+            )}
+            {campaign.virtualDiceEnabled && onOpenVirtualDice && (
+              <Button size="sm" variant="secondary" onClick={onOpenVirtualDice}>
+                <Dices className="h-3.5 w-3.5" />
+                Dau virtual
+              </Button>
+            )}
+            {access.canEdit && onOpenCopy && (
+              <Button size="sm" variant="secondary" onClick={onOpenCopy}>
+                <Copy className="h-3.5 w-3.5" />
+                Copiar a campanya
+              </Button>
+            )}
             {access.canEdit && onOpenIdentityConfig && (
               <Button size="sm" variant="secondary" onClick={onOpenIdentityConfig}>
                 <Pencil className="h-3.5 w-3.5" />

@@ -7,7 +7,7 @@ import type { CharacterSheetRecord } from '@/components/characters/types';
 import { AppShell } from '@/components/layout/AppShell';
 import { assertUuid } from '@/server/http';
 import { getServerAuthContext } from '@/server/auth/session';
-import { getCampaignDetail } from '@/server/services/campaign-service';
+import { getCampaignDetail, listCampaignsForActor } from '@/server/services/campaign-service';
 import { getCampaignCharacter } from '@/server/services/character-service';
 
 export const dynamic = 'force-dynamic';
@@ -29,6 +29,7 @@ export default async function CharacterSheetPage({
 
   let detail: Awaited<ReturnType<typeof getCampaignDetail>> | null = null;
   let character: Awaited<ReturnType<typeof getCampaignCharacter>> | null = null;
+  let copyTargetCampaigns: Array<{ id: string; name: string; roleInCampaign: 'gm' | 'player' | 'guest' }> = [];
   let errorMessage: string | null = null;
 
   try {
@@ -36,6 +37,19 @@ export default async function CharacterSheetPage({
     assertUuid(characterId, 'personatge');
     detail = await getCampaignDetail(db, ctx, id);
     character = await getCampaignCharacter(db, ctx, id, characterId);
+    const allCampaigns = await listCampaignsForActor(db, ctx);
+    copyTargetCampaigns = allCampaigns
+      .filter(
+        (c) =>
+          c.id !== detail!.campaign.id &&
+          c.systemId === detail!.campaign.systemId &&
+          !c.deletedAt
+      )
+      .map((c) => ({
+        id: c.id,
+        name: c.name,
+        roleInCampaign: c.roleInCampaign,
+      }));
   } catch (error) {
     errorMessage =
       error instanceof AppError
@@ -130,6 +144,7 @@ export default async function CharacterSheetPage({
                 .filter((m) => m.status === 'active')
                 .map((m) => ({ id: m.id, displayName: m.displayName }))
             : undefined,
+          copyTargetCampaigns,
         }}
         initialCharacter={serializedCharacter}
         initialOpenEditModal={sp.edit === '1' && character.canEdit}
