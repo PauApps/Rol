@@ -43,7 +43,8 @@ export default async function CharacterSheetPage({
         (c) =>
           c.id !== detail!.campaign.id &&
           c.systemId === detail!.campaign.systemId &&
-          !c.deletedAt
+          !c.deletedAt &&
+          (character!.isMine || c.roleInCampaign === 'gm')
       )
       .map((c) => ({
         id: c.id,

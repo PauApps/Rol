@@ -33,6 +33,63 @@ export type AcceptPlayerInvitationInput =
   | { mode: 'recover' };
 
 /**
+ * Ensures an active registered player membership exists for `(campaignId, user.id)`
+ * inside an existing DB transaction, reusing active rows, reactivating revoked rows,
+ * and never creating duplicate memberships.
+ */
+export async function ensureRegisteredCampaignMembership(
+  tx: AppDatabase,
+  params: {
+    campaignId: string;
+    user: { id: string; displayName: string };
+  }
+): Promise<{
+  member: typeof campaignMembers.$inferSelect;
+  outcome: 'existing' | 'reactivated' | 'created';
+}> {
+  const [existing] = await tx
+    .select()
+    .from(campaignMembers)
+    .where(
+      and(
+        eq(campaignMembers.campaignId, params.campaignId),
+        eq(campaignMembers.userId, params.user.id)
+      )
+    )
+    .for('update')
+    .limit(1);
+
+  if (existing) {
+    if (existing.status === 'active') {
+      return { member: existing, outcome: 'existing' };
+    }
+    const [reactivated] = await tx
+      .update(campaignMembers)
+      .set({
+        status: 'active',
+        displayName: params.user.displayName,
+        updatedAt: new Date(),
+      })
+      .where(eq(campaignMembers.id, existing.id))
+      .returning();
+    return { member: reactivated, outcome: 'reactivated' };
+  }
+
+  const [inserted] = await tx
+    .insert(campaignMembers)
+    .values({
+      campaignId: params.campaignId,
+      userId: params.user.id,
+      memberType: 'registered',
+      displayName: params.user.displayName,
+      status: 'active',
+    })
+    .returning();
+
+  return { member: inserted, outcome: 'created' };
+}
+
+/**
  * Generates a single-use individual player invitation for a campaign.
  * Invitations NEVER auto-expire (DOCUMENT_MESTRE.md §5).
  */
@@ -544,27 +601,13 @@ export async function acceptPlayerInvitation(
         throw conflict('ALREADY_MEMBER', 'Aquest compte ja participa en la campanya.');
       }
 
-      let member: typeof campaignMembers.$inferSelect;
-      if (existingMembership) {
-        const [reactivated] = await tx
-          .update(campaignMembers)
-          .set({ status: 'active', updatedAt: new Date() })
-          .where(eq(campaignMembers.id, existingMembership.id))
-          .returning();
-        member = reactivated;
-      } else {
-        const [inserted] = await tx
-          .insert(campaignMembers)
-          .values({
-            campaignId: row.campaign.id,
-            userId: userRow.id,
-            memberType: 'registered',
-            displayName: userRow.displayName,
-            status: 'active',
-          })
-          .returning();
-        member = inserted;
-      }
+      const { member } = await ensureRegisteredCampaignMembership(tx, {
+        campaignId: row.campaign.id,
+        user: {
+          id: userRow.id,
+          displayName: userRow.displayName,
+        },
+      });
 
       await tx
         .update(playerInvitations)

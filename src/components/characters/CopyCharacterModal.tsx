@@ -28,6 +28,32 @@ const SECTION_KEYS: Array<keyof SelectiveCharacterCopySections> = [
   'storyAndAppearance',
 ];
 
+interface OwnerAssignmentSummary {
+  status: string;
+  userId: string | null;
+  memberId: string | null;
+  displayName: string | null;
+}
+
+function formatOwnerAssignmentMessage(assignment?: OwnerAssignmentSummary): string | null {
+  if (!assignment) return null;
+  const ownerName = assignment.displayName?.trim() || 'el jugador propietari';
+  switch (assignment.status) {
+    case 'assigned_new_member':
+      return `S’ha incorporat automàticament ${ownerName} com a jugador de la campanya de destinació i se li ha assignat la còpia.`;
+    case 'assigned_reactivated_member':
+      return `S’ha reactivat l’accés de ${ownerName} a la campanya de destinació i se li ha assignat la còpia.`;
+    case 'assigned_existing_member':
+      return `La còpia s’ha assignat a ${ownerName}, que ja era jugador de la campanya de destinació.`;
+    case 'owner_is_target_gm':
+      return 'Ets el GM d’aquesta campanya; la còpia queda com a personatge del GM.';
+    case 'unassigned_no_owner':
+      return 'El personatge original no tenia jugador assignat; la còpia queda com a personatge del GM.';
+    default:
+      return null;
+  }
+}
+
 export function CopyCharacterModal({
   open,
   sourceCampaignId,
@@ -51,7 +77,10 @@ export function CopyCharacterModal({
     id: string;
     name: string;
     campaignId: string;
+    ownerAssignment?: OwnerAssignmentSummary;
   } | null>(null);
+
+  const selectedTarget = targetCampaigns.find((c) => c.id === targetCampaignId);
 
   async function handleCopy() {
     if (!targetCampaignId) {
@@ -82,6 +111,7 @@ export function CopyCharacterModal({
         id: data.character.id,
         name: data.character.name,
         campaignId: data.targetCampaignId,
+        ownerAssignment: data.ownerAssignment,
       });
     } catch {
       setError('Error de connexió en copiar el personatge.');
@@ -101,9 +131,16 @@ export function CopyCharacterModal({
         <div className="space-y-4">
           <div className="flex items-start gap-2 rounded-[var(--rol-radius-md)] border border-[var(--rol-status-success-border)] bg-[var(--rol-status-success-bg)] p-3 text-sm text-[var(--rol-status-success-ink)]">
             <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
-            <p>
-              S’ha creat la còpia <strong>{copiedResult.name}</strong> a la campanya seleccionada.
-            </p>
+            <div className="space-y-1">
+              <p>
+                S’ha creat la còpia <strong>{copiedResult.name}</strong> a la campanya seleccionada.
+              </p>
+              {formatOwnerAssignmentMessage(copiedResult.ownerAssignment) && (
+                <p className="text-xs">
+                  {formatOwnerAssignmentMessage(copiedResult.ownerAssignment)}
+                </p>
+              )}
+            </div>
           </div>
           <div className="flex justify-end gap-2">
             <Button variant="ghost" onClick={onClose}>
@@ -176,6 +213,14 @@ export function CopyCharacterModal({
                   ))}
                 </div>
               </div>
+
+              {selectedTarget?.roleInCampaign === 'gm' && character.memberId !== null && (
+                <p className="rounded-[var(--rol-radius-md)] border border-[var(--rol-border-subtle)] bg-[var(--rol-bg-surface-alt)]/30 p-2.5 text-[11px] text-[var(--rol-ink-secondary)]">
+                  Com a GM, si el propietari original té un compte registrat actiu i encara no
+                  forma part de la campanya de destinació, s’incorporarà automàticament com a
+                  jugador i se li assignarà aquesta còpia.
+                </p>
+              )}
 
               <p className="rounded-[var(--rol-radius-md)] border border-[var(--rol-border-subtle)] bg-[var(--rol-bg-surface-alt)]/40 p-2.5 text-[11px] text-[var(--rol-ink-muted)]">
                 <strong>No es copien automàticament:</strong> punts d’experiència, nivell actual,

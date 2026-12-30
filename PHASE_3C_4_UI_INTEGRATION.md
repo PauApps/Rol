@@ -115,15 +115,52 @@
 
 ---
 
-## 6. Proves executades i resultats reals
+## 6. Revisió correctiva — Còpia selectiva amb incorporació automàtica del propietari
+
+### Causa arrel identificada
+`copyCharacterToCampaign()` (`src/server/services/character-service.ts`) cridava `createCharacterBase()` **sense resoldre ni passar `memberId`** i registrava l’auditoria fora de la transacció:
+- Quan un GM copiava el personatge d’un jugador a una altra campanya pròpia, `createCharacterBase()` deixava `memberId: null` (assignant la còpia com a personatge del GM).
+- No existia cap helper reutilitzable per garantir la pertinença d’un compte registrat a una campanya sense passar per una invitació manual (la lògica estava incrustada dins `acceptPlayerInvitation` en mode `login`).
+- Tampoc es bloquejava explícitament el cas en què un usuari és GM a la campanya d’origen però només jugador a la campanya de destinació en copiar el personatge d’un altre jugador.
+
+### Correcció i regles de seguretat aplicades (sense migracions SQL)
+- **Helper compartit de membresia (`src/server/services/player-invitation-service.ts`):**
+  - Extret i exportat `ensureRegisteredCampaignMembership(tx, { campaignId, user })`, amb `SELECT ... FOR UPDATE` sobre `campaign_members` per reutilitzar membres actius (`'existing'`), reactivar membres revocats (`'reactivated'`) o crear-ne un de nou (`'created'`) com a `memberType: 'registered'` i `status: 'active'`, aprofitant l’índex únic parcial `(campaign_id, user_id) WHERE user_id IS NOT NULL`.
+  - `acceptPlayerInvitation` (mode `login`) reutilitza aquest mateix helper mantenint la comprovació `ALREADY_MEMBER`.
+- **Còpia i incorporació atòmiques en una sola transacció (`src/server/services/character-service.ts`):**
+  - Refactoritzat internament `createCharacterBase()` en `prepareCharacterBaseWrite()`, `insertPreparedCharacterInTx()` i `formatCreatedCharacterResponse()` (sense duplicar lògica ni crear transaccions niades).
+  - `copyCharacterToCampaign()` exigeix `targetAccess.accessRole === 'gm'` quan el personatge no pertany a l’actor (`403 TARGET_CAMPAIGN_GM_REQUIRED`), conserva la validació de `creationConfig` i `maxCharactersPerPlayer`, bloqueja el personatge original amb `FOR SHARE` sense modificar-lo mai, i dins d’una **mateixa transacció**:
+    - Si el propietari és un compte registrat actiu i no és `admin` ni el GM de destinació: crida `ensureRegisteredCampaignMembership()`, registra `campaign_member.auto_joined_from_copy` si és nou o reactivat, i assigna el nou personatge al `member.id` resultant.
+    - Si el propietari és un convidat sense compte registrat (`userId === null` o `memberType !== 'registered'`): rebutja amb `400 OWNER_ACCOUNT_REQUIRED`.
+    - Si el compte del propietari està bloquejat/desactivat o és `admin`: rebutja amb `403 OWNER_ACCOUNT_INVALID`.
+    - Si el propietari és el GM de la campanya de destinació o el personatge original no té jugador: la còpia queda sense `memberId` (personatge del GM).
+    - Qualsevol fallada durant la inserció o validació de límit fa rollback complet, sense deixar cap membre incorporat parcialment ni cap registre d’auditoria orfe.
+  - Retorna `ownerAssignment` (`status`, `userId`, `memberId`, `displayName`).
+- **Interfície (`src/app/campaigns/[id]/characters/[characterId]/page.tsx` i `src/components/characters/CopyCharacterModal.tsx`):**
+  - Filtra `copyTargetCampaigns` per `(character.isMine || c.roleInCampaign === 'gm')`.
+  - Informa clarament el GM abans de copiar i mostra el resultat real de l’assignació/incorporació del propietari després de crear la còpia.
+
+### Fitxers modificats i creats
+- `src/server/services/player-invitation-service.ts`
+- `src/server/services/character-service.ts`
+- `src/app/campaigns/[id]/characters/[characterId]/page.tsx`
+- `src/components/characters/CopyCharacterModal.tsx`
+- `tests/phase3c4-copy-owner-membership.test.ts` (nova suite de regressió)
+
+---
+
+## 7. Proves executades i resultats reals
 
 1. `npm.cmd run typecheck` → **0 errors (`ExitCode = 0`)**.
-2. `npm.cmd test` *(executat en aquest equip amb màscara d’afinitat CPU `0xF3` segons `PHASE_3C_3_PGLITE_TEST_FIX.md`)* → **16 fitxers passats (16/16), 59 proves passades (59/59) (`ExitCode = 0`, `50.73s`)**, incloent `tests/phase3c4-hit-dice-assignment.test.ts` (4/4) i la regressió de microsegons a `tests/phase3c4-rests-dice-custom-copy.test.ts` (4/4).
+2. `npm.cmd test` *(executat en aquest equip amb màscara d’afinitat CPU `0xF3` segons `PHASE_3C_3_PGLITE_TEST_FIX.md`)* → **17 fitxers passats (17/17), 61 proves passades (61/61) (`ExitCode = 0`, `71.78s`)**, incloent `tests/phase3c4-copy-owner-membership.test.ts` (2/2) que cobreix tots els casos obligatoris (incorporació automàtica, reutilització sense duplicats, reactivació de membre revocat, accés i permisos del jugador, privacitat de `gmNotes`/`fieldPermissions`/`gm_only`, rollback transaccional complet amb fallada real de BD `CHECK`, preservació del personatge original, integritat dels permisos del GM, rebuig de GM no autoritzat, convidat sense compte i compte bloquejat).
 3. `npm.cmd run build` → **Next.js 16.4.6 (Turbopack) compilat correctament (`ExitCode = 0`)**.
 
 ---
 
-## 7. Limitacions pendents
+## 8. Limitacions pendents
+
+- **Propietaris convidats sense compte registrat:** no s’incorporen automàticament a altres campanyes (la còpia es bloqueja amb `OWNER_ACCOUNT_REQUIRED` fins que el convidat vinculi el seu accés a un compte registrat).
+- **Membres revocats a destinació:** si el GM copia un personatge d’un compte registrat que tenia un membre `revoked` a la campanya de destinació, aquest membre es reactiva automàticament (`assigned_reactivated_member`) mantenint una sola fila.
 
 - **Nivell de cansament (*exhaustion*):** el model `Dnd5e2014SheetData` actual no inclou un camp `exhaustionLevel` (s’ha evitat alterar l’esquema `.strict()` existent per no trencar compatibilitat). El modal de descans llarg ho indica explícitament; si s’hi vol donar suport, requerirà una ampliació dedicada del model de domini.
 - **Historial de dau virtual no persistent:** les tirades es perden en recarregar la pàgina (per disseny, sense persistència innecessària en aquesta fase).

@@ -1,6 +1,6 @@
 import { randomInt, randomUUID } from 'node:crypto';
 import { and, desc, eq, sql } from 'drizzle-orm';
-import { campaignMembers, characters } from '@/db/schema';
+import { campaignMembers, characters, users } from '@/db/schema';
 import type { AppDatabase } from '@/db/types';
 import { normalizeCampaignCreationConfig } from '@/domain/campaigns/creation-config';
 import { badRequest, conflict, forbidden, notFound } from '@/domain/errors';
@@ -43,9 +43,10 @@ import {
   type VirtualDiceRollRequestInput,
 } from '@/domain/systems/dnd5e-2014';
 import { getGameSystem } from '@/domain/systems/registry';
-import { assertCampaignAccess } from '../auth/policies';
+import { assertCampaignAccess, type CampaignAccessResult } from '../auth/policies';
 import type { AuthContext } from '../auth/session';
 import { recordAuditLog } from './audit-service';
+import { ensureRegisteredCampaignMembership } from './player-invitation-service';
 
 export {
   DEFAULT_PLAYER_EDITABLE_FIELDS,
@@ -341,13 +342,21 @@ export async function getCampaignCharacter(
   };
 }
 
-export async function createCharacterBase(
-  db: AppDatabase,
-  ctx: AuthContext | null,
-  campaignId: string,
+interface PreparedCharacterBaseWrite {
+  name: string;
+  systemDef: NonNullable<ReturnType<typeof getGameSystem>>;
+  validatedSheet: Dnd5e2014SheetData;
+  normalizedPermissions: NormalizedCharacterFieldPermissions;
+  cleanCustomFields: Record<string, unknown>;
+  gmNotes: string;
+  startingLevel: number;
+  warnings: string[];
+}
+
+function prepareCharacterBaseWrite(
+  access: CampaignAccessResult,
   input: CreateCharacterInput
-) {
-  const access = await assertCampaignAccess(db, ctx, campaignId);
+): PreparedCharacterBaseWrite {
   const name = input.name.trim();
 
   if (name.length < 1 || name.length > 100) {
@@ -363,7 +372,6 @@ export async function createCharacterBase(
   }
 
   const isGm = access.accessRole === 'gm';
-  const allowOverride = isGm && input.overrideLimit === true;
 
   if (!isGm) {
     if (input.gmNotes !== undefined || input.fieldPermissions !== undefined) {
@@ -449,11 +457,126 @@ export async function createCharacterBase(
     assertPlayerPreparedSpellLimits(validatedSheet, isGm);
   }
 
-  const normalizedPermissions = normalizeFieldPermissions(
-    isGm ? input.fieldPermissions : undefined
-  );
-  const cleanCustomFields = isGm ? sanitizeCustomFieldsPatch(input.customFields) : {};
-  const gmNotes = isGm ? (input.gmNotes ?? '') : '';
+  return {
+    name,
+    systemDef,
+    validatedSheet,
+    normalizedPermissions: normalizeFieldPermissions(isGm ? input.fieldPermissions : undefined),
+    cleanCustomFields: isGm ? sanitizeCustomFieldsPatch(input.customFields) : {},
+    gmNotes: isGm ? (input.gmNotes ?? '') : '',
+    startingLevel: creationConfig.startingLevel,
+    warnings: creationValidation.warnings,
+  };
+}
+
+async function insertPreparedCharacterInTx(
+  tx: AppDatabase,
+  access: CampaignAccessResult,
+  ctx: AuthContext | null,
+  prepared: PreparedCharacterBaseWrite,
+  resolvedMemberId: string | null,
+  allowOverride: boolean
+) {
+  // Server-side enforcement of per-player character limit
+  if (resolvedMemberId !== null && access.campaign.maxCharactersPerPlayer !== null) {
+    const [{ count }] = await tx
+      .select({ count: sql<number>`count(*)::int` })
+      .from(characters)
+      .where(
+        and(
+          eq(characters.campaignId, access.campaign.id),
+          eq(characters.memberId, resolvedMemberId)
+        )
+      );
+
+    if (count >= access.campaign.maxCharactersPerPlayer && !allowOverride) {
+      throw forbidden(
+        'CHARACTER_LIMIT_REACHED',
+        `S’ha assolit el límit màxim de ${access.campaign.maxCharactersPerPlayer} personatges per jugador en aquesta campanya.`
+      );
+    }
+  }
+
+  const now = new Date();
+  const [inserted] = await tx
+    .insert(characters)
+    .values({
+      campaignId: access.campaign.id,
+      memberId: resolvedMemberId,
+      systemId: prepared.systemDef.id,
+      name: prepared.name,
+      schemaVersion: prepared.systemDef.schemaVersion,
+      sheetData: prepared.validatedSheet,
+      customFields: prepared.cleanCustomFields,
+      fieldPermissions: prepared.normalizedPermissions,
+      gmNotes: prepared.gmNotes,
+      createdByUserId: ctx?.kind === 'user' ? ctx.user.id : null,
+      createdAt: now,
+      updatedAt: now,
+    })
+    .returning();
+
+  await recordAuditLog(tx, {
+    actorUserId: ctx?.kind === 'user' ? ctx.user.id : null,
+    actorMemberId: ctx?.kind === 'guest' ? ctx.member.id : null,
+    campaignId: access.campaign.id,
+    action: 'character.base_created',
+    targetType: 'character',
+    targetId: inserted.id,
+    metadata: {
+      name: inserted.name,
+      systemId: inserted.systemId,
+      schemaVersion: inserted.schemaVersion,
+      startingLevel: prepared.startingLevel,
+    },
+  });
+
+  return inserted;
+}
+
+function formatCreatedCharacterResponse(
+  created: typeof characters.$inferSelect,
+  prepared: PreparedCharacterBaseWrite,
+  isGm: boolean
+) {
+  const computed = computeDnd5e2014Sheet(prepared.validatedSheet);
+
+  if (isGm) {
+    return {
+      ...created,
+      sheetData: prepared.validatedSheet,
+      fieldPermissions: prepared.normalizedPermissions,
+      computed,
+      warnings: prepared.warnings,
+    };
+  }
+
+  return {
+    id: created.id,
+    campaignId: created.campaignId,
+    memberId: created.memberId,
+    systemId: created.systemId,
+    name: created.name,
+    schemaVersion: created.schemaVersion,
+    sheetData: prepared.validatedSheet,
+    computed,
+    customFields: created.customFields,
+    warnings: prepared.warnings,
+    createdAt: created.createdAt,
+    updatedAt: created.updatedAt,
+  };
+}
+
+export async function createCharacterBase(
+  db: AppDatabase,
+  ctx: AuthContext | null,
+  campaignId: string,
+  input: CreateCharacterInput
+) {
+  const access = await assertCampaignAccess(db, ctx, campaignId);
+  const isGm = access.accessRole === 'gm';
+  const allowOverride = isGm && input.overrideLimit === true;
+  const prepared = prepareCharacterBaseWrite(access, input);
 
   const created = await db.transaction(async (tx) => {
     let resolvedMemberId: string | null = null;
@@ -487,89 +610,10 @@ export async function createCharacterBase(
       resolvedMemberId = access.member!.id;
     }
 
-    // Server-side enforcement of per-player character limit
-    if (resolvedMemberId !== null && access.campaign.maxCharactersPerPlayer !== null) {
-      const [{ count }] = await tx
-        .select({ count: sql<number>`count(*)::int` })
-        .from(characters)
-        .where(
-          and(
-            eq(characters.campaignId, access.campaign.id),
-            eq(characters.memberId, resolvedMemberId)
-          )
-        );
-
-      if (count >= access.campaign.maxCharactersPerPlayer && !allowOverride) {
-        throw forbidden(
-          'CHARACTER_LIMIT_REACHED',
-          `S’ha assolit el límit màxim de ${access.campaign.maxCharactersPerPlayer} personatges per jugador en aquesta campanya.`
-        );
-      }
-    }
-
-    const now = new Date();
-    const [inserted] = await tx
-      .insert(characters)
-      .values({
-        campaignId: access.campaign.id,
-        memberId: resolvedMemberId,
-        systemId: systemDef.id,
-        name,
-        schemaVersion: systemDef.schemaVersion,
-        sheetData: validatedSheet,
-        customFields: cleanCustomFields,
-        fieldPermissions: normalizedPermissions,
-        gmNotes,
-        createdByUserId: ctx?.kind === 'user' ? ctx.user.id : null,
-        createdAt: now,
-        updatedAt: now,
-      })
-      .returning();
-
-    await recordAuditLog(tx, {
-      actorUserId: ctx?.kind === 'user' ? ctx.user.id : null,
-      actorMemberId: ctx?.kind === 'guest' ? ctx.member.id : null,
-      campaignId: access.campaign.id,
-      action: 'character.base_created',
-      targetType: 'character',
-      targetId: inserted.id,
-      metadata: {
-        name: inserted.name,
-        systemId: inserted.systemId,
-        schemaVersion: inserted.schemaVersion,
-        startingLevel: creationConfig.startingLevel,
-      },
-    });
-
-    return inserted;
+    return insertPreparedCharacterInTx(tx, access, ctx, prepared, resolvedMemberId, allowOverride);
   });
 
-  const computed = computeDnd5e2014Sheet(validatedSheet);
-
-  if (isGm) {
-    return {
-      ...created,
-      sheetData: validatedSheet,
-      fieldPermissions: normalizedPermissions,
-      computed,
-      warnings: creationValidation.warnings,
-    };
-  }
-
-  return {
-    id: created.id,
-    campaignId: created.campaignId,
-    memberId: created.memberId,
-    systemId: created.systemId,
-    name: created.name,
-    schemaVersion: created.schemaVersion,
-    sheetData: validatedSheet,
-    computed,
-    customFields: created.customFields,
-    warnings: creationValidation.warnings,
-    createdAt: created.createdAt,
-    updatedAt: created.updatedAt,
-  };
+  return formatCreatedCharacterResponse(created, prepared, isGm);
 }
 
 export async function updateCharacterBase(
@@ -1480,9 +1524,28 @@ export async function deleteCharacterCustomField(
   return getCampaignCharacter(db, ctx, campaignId, txResult.existingId);
 }
 
+export type CopyOwnerAssignmentStatus =
+  | 'assigned_new_member'
+  | 'assigned_reactivated_member'
+  | 'assigned_existing_member'
+  | 'assigned_self'
+  | 'owner_is_target_gm'
+  | 'unassigned_no_owner';
+
+export interface CopyOwnerAssignment {
+  status: CopyOwnerAssignmentStatus;
+  userId: string | null;
+  memberId: string | null;
+  displayName: string | null;
+}
+
 /**
  * Selectively copies safe base configuration of a character into another authorized campaign
  * of the same game system. Always validates destination `creationConfig` and player limits.
+ *
+ * When executed by the destination campaign GM on a character owned by an active registered
+ * user account, automatically ensures the owner's player membership in the destination campaign
+ * and assigns the copied character to them within the SAME database transaction.
  */
 export async function copyCharacterToCampaign(
   db: AppDatabase,
@@ -1509,6 +1572,13 @@ export async function copyCharacterToCampaign(
     );
   }
 
+  if (!sourceChar.isMine && targetAccess.accessRole !== 'gm') {
+    throw forbidden(
+      'TARGET_CAMPAIGN_GM_REQUIRED',
+      'Només el Director de Joc autoritzat de la campanya de destinació pot copiar i incorporar aquest personatge.'
+    );
+  }
+
   const resolvedName = (
     input.targetName?.trim() || (input.sections.identity ? sourceChar.name : '')
   ).trim();
@@ -1530,32 +1600,181 @@ export async function copyCharacterToCampaign(
     resolvedName
   );
 
-  const created = await createCharacterBase(db, ctx, input.targetCampaignId, {
+  const isTargetGm = targetAccess.accessRole === 'gm';
+  const allowOverride = isTargetGm && input.overrideLimit === true;
+  const prepared = prepareCharacterBaseWrite(targetAccess, {
     name: resolvedName,
     sheetData: copyPatch,
-    overrideLimit: targetAccess.accessRole === 'gm' ? input.overrideLimit === true : false,
+    overrideLimit: allowOverride,
   });
 
-  await recordAuditLog(db, {
-    actorUserId: ctx?.kind === 'user' ? ctx.user.id : null,
-    actorMemberId: ctx?.kind === 'guest' ? ctx.member.id : null,
-    campaignId: input.targetCampaignId,
-    action: 'character.copied_from_campaign',
-    targetType: 'character',
-    targetId: created.id,
-    metadata: {
-      sourceCampaignId,
-      sourceCharacterId,
-      copiedSections: Object.entries(input.sections)
-        .filter(([, enabled]) => enabled)
-        .map(([key]) => key),
-    },
+  const copiedSections = Object.entries(input.sections)
+    .filter(([, enabled]) => enabled)
+    .map(([key]) => key);
+
+  const txResult = await db.transaction(async (tx) => {
+    const [sourceRow] = await tx
+      .select({
+        id: characters.id,
+        memberId: characters.memberId,
+      })
+      .from(characters)
+      .where(
+        and(
+          eq(characters.id, sourceCharacterId),
+          eq(characters.campaignId, sourceAccess.campaign.id)
+        )
+      )
+      .for('share')
+      .limit(1);
+
+    if (!sourceRow) {
+      throw notFound('CHARACTER_NOT_FOUND', 'Personatge original no trobat dins la campanya d’origen.');
+    }
+
+    let resolvedTargetMemberId: string | null = null;
+    let ownerAssignment: CopyOwnerAssignment;
+
+    if (isTargetGm) {
+      if (sourceRow.memberId === null) {
+        resolvedTargetMemberId = null;
+        ownerAssignment = {
+          status: 'unassigned_no_owner',
+          userId: null,
+          memberId: null,
+          displayName: null,
+        };
+      } else {
+        const [ownerRow] = await tx
+          .select({
+            memberId: campaignMembers.id,
+            userId: campaignMembers.userId,
+            memberType: campaignMembers.memberType,
+            userIdRef: users.id,
+            userStatus: users.status,
+            userRole: users.role,
+            userDisplayName: users.displayName,
+          })
+          .from(campaignMembers)
+          .leftJoin(users, eq(campaignMembers.userId, users.id))
+          .where(
+            and(
+              eq(campaignMembers.id, sourceRow.memberId),
+              eq(campaignMembers.campaignId, sourceAccess.campaign.id)
+            )
+          )
+          .limit(1);
+
+        if (!ownerRow || ownerRow.userId === null || ownerRow.memberType !== 'registered') {
+          throw badRequest(
+            'OWNER_ACCOUNT_REQUIRED',
+            'El propietari del personatge original no disposa d’un compte d’usuari registrat identificable. Cal vincular l’accés de convidat a un compte abans de copiar-lo a una altra campanya.'
+          );
+        }
+
+        if (
+          !ownerRow.userIdRef ||
+          ownerRow.userStatus !== 'active' ||
+          ownerRow.userRole === 'admin'
+        ) {
+          throw forbidden(
+            'OWNER_ACCOUNT_INVALID',
+            'El compte d’usuari propietari del personatge original no és vàlid o no està actiu per incorporar-lo com a jugador.'
+          );
+        }
+
+        if (ownerRow.userId === targetAccess.campaign.gmUserId) {
+          resolvedTargetMemberId = null;
+          ownerAssignment = {
+            status: 'owner_is_target_gm',
+            userId: ownerRow.userId,
+            memberId: null,
+            displayName: ownerRow.userDisplayName ?? null,
+          };
+        } else {
+          const membership = await ensureRegisteredCampaignMembership(tx, {
+            campaignId: targetAccess.campaign.id,
+            user: {
+              id: ownerRow.userId,
+              displayName: ownerRow.userDisplayName!,
+            },
+          });
+
+          if (membership.outcome !== 'existing') {
+            await recordAuditLog(tx, {
+              actorUserId: ctx?.kind === 'user' ? ctx.user.id : null,
+              campaignId: targetAccess.campaign.id,
+              action: 'campaign_member.auto_joined_from_copy',
+              targetType: 'campaign_member',
+              targetId: membership.member.id,
+              metadata: {
+                outcome: membership.outcome,
+                ownerUserId: ownerRow.userId,
+                sourceCampaignId,
+                sourceCharacterId,
+              },
+            });
+          }
+
+          resolvedTargetMemberId = membership.member.id;
+          ownerAssignment = {
+            status:
+              membership.outcome === 'created'
+                ? 'assigned_new_member'
+                : membership.outcome === 'reactivated'
+                  ? 'assigned_reactivated_member'
+                  : 'assigned_existing_member',
+            userId: ownerRow.userId,
+            memberId: membership.member.id,
+            displayName: membership.member.displayName,
+          };
+        }
+      }
+    } else {
+      resolvedTargetMemberId = targetAccess.member!.id;
+      ownerAssignment = {
+        status: 'assigned_self',
+        userId: ctx?.kind === 'user' ? ctx.user.id : null,
+        memberId: targetAccess.member!.id,
+        displayName: targetAccess.member!.displayName,
+      };
+    }
+
+    const inserted = await insertPreparedCharacterInTx(
+      tx,
+      targetAccess,
+      ctx,
+      prepared,
+      resolvedTargetMemberId,
+      allowOverride
+    );
+
+    await recordAuditLog(tx, {
+      actorUserId: ctx?.kind === 'user' ? ctx.user.id : null,
+      actorMemberId: ctx?.kind === 'guest' ? ctx.member.id : null,
+      campaignId: input.targetCampaignId,
+      action: 'character.copied_from_campaign',
+      targetType: 'character',
+      targetId: inserted.id,
+      metadata: {
+        sourceCampaignId,
+        sourceCharacterId,
+        ownerAssignmentStatus: ownerAssignment.status,
+        assignedMemberId: resolvedTargetMemberId,
+        copiedSections,
+      },
+    });
+
+    return { inserted, ownerAssignment };
   });
+
+  const character = formatCreatedCharacterResponse(txResult.inserted, prepared, isTargetGm);
 
   return {
-    character: created,
+    character,
     sourceCampaignId,
     sourceCharacterId,
     targetCampaignId: input.targetCampaignId,
+    ownerAssignment: txResult.ownerAssignment,
   };
 }
