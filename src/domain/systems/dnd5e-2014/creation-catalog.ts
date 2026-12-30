@@ -1145,6 +1145,44 @@ function isStandardArrayExact(values: readonly number[]): boolean {
   return sorted.every((val, idx) => val === STANDARD_ARRAY_2014[idx]);
 }
 
+/** Final minus racial scores must be the pool in any order, plus at most `asiAllowance` points. */
+function fitsAbilityPool(
+  finalScores: Dnd5e2014AbilityScores,
+  pool: readonly number[],
+  bonusVectors: ReadonlyArray<Record<AbilityKey, number>>,
+  asiAllowance: number
+): boolean {
+  const sortedExpected = [...pool].sort((a, b) => a - b);
+  return bonusVectors.some((vec) => {
+    const bases = ABILITY_KEYS.map((k) => (finalScores[k] as number) - vec[k]).sort(
+      (a, b) => a - b
+    );
+    let deltaSum = 0;
+    for (let i = 0; i < 6; i++) {
+      if (bases[i] < sortedExpected[i] || bases[i] > 20) return false;
+      deltaSum += bases[i] - sortedExpected[i];
+    }
+    return deltaSum <= asiAllowance;
+  });
+}
+
+/** Whether the scores are an assignment of the six server-rolled totals (each used once). */
+export function matchesRolledAbilityTotals(
+  finalScores: Dnd5e2014AbilityScores,
+  rolledTotals: readonly number[],
+  race: RaceCatalogEntry | undefined,
+  subrace: SubraceCatalogEntry | undefined,
+  unlockedAsiCount = 0
+): boolean {
+  if (rolledTotals.length !== 6 || ABILITY_KEYS.some((k) => finalScores[k] === null)) return false;
+  return fitsAbilityPool(
+    finalScores,
+    rolledTotals,
+    enumerateValidRacialBonusVectors(race, subrace),
+    Math.max(0, unlockedAsiCount) * 2
+  );
+}
+
 export function validateAbilityScoresAgainstMethod(
   finalScores: Dnd5e2014AbilityScores,
   method: AbilityScoreMethod,
@@ -1182,19 +1220,9 @@ export function validateAbilityScoresAgainstMethod(
       };
     }
     // With ASI budget above level 1, verify final minus racial fits >= standard array within budget
-    const sortedExpected = [...STANDARD_ARRAY_2014].sort((a, b) => a - b);
-    const okWithAsi = bonusVectors.some((vec) => {
-      const bases = ABILITY_KEYS.map((k) => (finalScores[k] as number) - vec[k]).sort(
-        (a, b) => a - b
-      );
-      let deltaSum = 0;
-      for (let i = 0; i < 6; i++) {
-        if (bases[i] < sortedExpected[i] || bases[i] > 20) return false;
-        deltaSum += bases[i] - sortedExpected[i];
-      }
-      return deltaSum <= asiAllowance;
-    });
-    if (okWithAsi) return { valid: true };
+    if (fitsAbilityPool(finalScores, STANDARD_ARRAY_2014, bonusVectors, asiAllowance)) {
+      return { valid: true };
+    }
     return {
       valid: false,
       reason: 'Les puntuacions superen el pressupost de l’array estàndard + millores de nivell.',
@@ -1277,14 +1305,15 @@ export interface RolledAbilityResult {
   dropped: number;
 }
 
-export function roll4d6DropLowestSet(rng: () => number = Math.random): RolledAbilityResult[] {
+/** `rollDie` must return a fair integer from 1 to 6; the server supplies it with `crypto.randomInt`. */
+export function roll4d6DropLowestSet(rollDie: () => number): RolledAbilityResult[] {
   const results: RolledAbilityResult[] = [];
   for (let i = 0; i < 6; i++) {
     const dice: [number, number, number, number] = [
-      Math.floor(rng() * 6) + 1,
-      Math.floor(rng() * 6) + 1,
-      Math.floor(rng() * 6) + 1,
-      Math.floor(rng() * 6) + 1,
+      rollDie(),
+      rollDie(),
+      rollDie(),
+      rollDie(),
     ];
     const sorted = [...dice].sort((a, b) => a - b);
     const dropped = sorted[0];

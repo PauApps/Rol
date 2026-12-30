@@ -138,6 +138,8 @@ export interface CharacterCampaignContext {
   systemId: string;
   systemName: string;
   virtualDiceEnabled: boolean;
+  /** 4d6 campaigns: players need explicit GM authorization to edit ability scores. */
+  abilitiesNeedAuthorization?: boolean;
   canManage: boolean;
   accessRole: 'gm' | 'player' | 'guest';
   members?: ReadonlyArray<{ id: string; displayName: string }>;

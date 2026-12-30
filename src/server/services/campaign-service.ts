@@ -376,6 +376,10 @@ const CAMPAIGN_AUDIT_ACTION_META: Record<
     category: 'player',
   },
   'character.base_created': { labelCa: 'Personatge creat', category: 'character' },
+  'character.abilities_rolled': {
+    labelCa: 'Tirada de característiques (4d6)',
+    category: 'character',
+  },
   'character.copied_from_campaign': {
     labelCa: 'Personatge copiat d’una altra campanya',
     category: 'character',

@@ -364,6 +364,7 @@ export function CharacterSheetClient({
           onClose={() => setGmModalOpen(false)}
           campaignId={campaign.id}
           character={character}
+          abilitiesNeedAuthorization={campaign.abilitiesNeedAuthorization}
           onUpdated={handleGmModalUpdated}
         />
       )}

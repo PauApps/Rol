@@ -25,6 +25,7 @@ import {
   mergeDnd5e2014SheetPatch,
   normalizeDnd5e2014Sheet,
   normalizeFieldPermissions,
+  resolvePlayerPermissionsForMethod,
   sanitizeCustomFieldsForViewer,
   validateCharacterAgainstCampaignConfig,
   validateCustomFieldKey,
@@ -46,6 +47,7 @@ import {
 import { getGameSystem } from '@/domain/systems/registry';
 import { assertCampaignAccess, type CampaignAccessResult } from '../auth/policies';
 import type { AuthContext } from '../auth/session';
+import { claimAbilityRollInTx } from './ability-roll-service';
 import { recordAuditLog } from './audit-service';
 import {
   buildInitialCharacterDiffs,
@@ -351,6 +353,10 @@ export async function getCampaignCharacter(
   // Compute derived snapshot strictly over non-GM visible data
   const safeSheetForComputation = normalizeDnd5e2014Sheet(sanitizedSheet, row.name);
   const isMine = row.memberId === access.member!.id;
+  const playerPerms = resolvePlayerPermissionsForMethod(
+    perms,
+    normalizeCampaignCreationConfig(access.campaign.creationConfig).abilityScoreMethod
+  );
 
   return {
     id: row.id,
@@ -365,7 +371,7 @@ export async function getCampaignCharacter(
     customFields: sanitizedCustomFields,
     isMine,
     canEdit: isMine,
-    editableFields: isMine ? perms.playerEditableFields : [],
+    editableFields: isMine ? playerPerms.playerEditableFields : [],
     authorizedOverrideFields: isMine ? perms.authorizedOverrideFields : [],
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
@@ -514,6 +520,7 @@ async function insertPreparedCharacterInTx(
     reason?: string | null;
     sessionRef?: string | null;
     metadata?: Record<string, unknown>;
+    abilityRollId?: string | null;
   }
 ) {
   // Server-side enforcement of per-player character limit
@@ -592,6 +599,7 @@ async function insertPreparedCharacterInTx(
       startingLevel: prepared.startingLevel,
       memberId: resolvedMemberId,
       batchId: revisionBatch.batchId,
+      ...(revisionOptions?.abilityRollId ? { abilityRollId: revisionOptions.abilityRollId } : {}),
     },
   });
 
@@ -674,10 +682,14 @@ export async function createCharacterBase(
       resolvedMemberId = access.member!.id;
     }
 
+    const abilityRoll = await claimAbilityRollInTx(tx, access, prepared.validatedSheet);
+    if (abilityRoll.warning) prepared.warnings.push(abilityRoll.warning);
+
     return insertPreparedCharacterInTx(tx, access, ctx, prepared, resolvedMemberId, allowOverride, {
       operation: 'character.base_created',
       reason: input.reason,
       sessionRef: input.sessionRef,
+      abilityRollId: abilityRoll.abilityRollId,
     });
   });
 
@@ -809,8 +821,12 @@ export async function updateCharacterBase(
         }
       }
 
+      const playerPerms = resolvePlayerPermissionsForMethod(
+        perms,
+        creationConfig.abilityScoreMethod
+      );
       for (const touchedPath of sheetPatchTouched) {
-        const decision = evaluatePlayerFieldAccess(touchedPath, perms);
+        const decision = evaluatePlayerFieldAccess(touchedPath, playerPerms);
         if (!decision.allowed) {
           if (decision.reason === 'OFFICIAL_CALCULATION_PROTECTED') {
             throw forbidden(

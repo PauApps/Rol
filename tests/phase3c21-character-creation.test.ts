@@ -113,7 +113,7 @@ describe('Fase 3 (Increment 3C.2.1): Creació guiada i configuració editable de
     ).toBe(false);
 
     // Tirada 4d6 descartant el menor
-    const rolled = roll4d6DropLowestSet(() => 0.5); // tots 4 -> 12
+    const rolled = roll4d6DropLowestSet(() => 4); // tots 4 -> 12
     expect(rolled).toHaveLength(6);
     expect(rolled.every((r) => r.total === 12)).toBe(true);
   });
@@ -306,6 +306,7 @@ describe('Fase 3 (Increment 3C.2.1): Creació guiada i configuració editable de
       expect(
         renderToStaticMarkup(
           React.createElement(StepAbilities, {
+            campaignId: camp.id,
             state,
             config: strictConfig,
             isGm: false,

@@ -1,5 +1,6 @@
 'use client';
 
+import { useState } from 'react';
 import { Dices, Lock, Sparkles } from 'lucide-react';
 import {
   ABILITY_METHOD_LABELS_CA,
@@ -16,8 +17,8 @@ import {
   calculatePointBuyCost,
   getRaceEntry,
   getSubraceEntry,
-  roll4d6DropLowestSet,
   type AbilityKey,
+  type RolledAbilityResult,
 } from '@/domain/systems/dnd5e-2014';
 import { Badge } from '@/components/ui/Badge';
 import { Button } from '@/components/ui/Button';
@@ -30,13 +31,22 @@ import {
 } from './wizard-state';
 
 interface StepAbilitiesProps {
+  campaignId: string;
   state: CharacterWizardState;
   config: CampaignCreationConfig;
   isGm: boolean;
   onChange: (updater: (prev: CharacterWizardState) => CharacterWizardState) => void;
 }
 
-export function StepAbilities({ state, config, isGm, onChange }: StepAbilitiesProps) {
+export function StepAbilities({
+  campaignId,
+  state,
+  config,
+  isGm,
+  onChange,
+}: StepAbilitiesProps) {
+  const [rolling, setRolling] = useState(false);
+  const [rollError, setRollError] = useState<string | null>(null);
   const method = config.abilityScoreMethod;
   const race = state.raceMode === 'catalog' ? getRaceEntry(state.raceId) : undefined;
   const subrace = getSubraceEntry(race, state.subraceId);
@@ -65,23 +75,39 @@ export function StepAbilities({ state, config, isGm, onChange }: StepAbilitiesPr
     });
   }
 
-  function handleRollAll() {
-    const rolled = roll4d6DropLowestSet();
-    onChange((prev) => ({
-      ...prev,
-      rolledPool: rolled,
-      baseAbilities: {
-        str: rolled[0]?.total ?? 10,
-        dex: rolled[1]?.total ?? 10,
-        con: rolled[2]?.total ?? 10,
-        int: rolled[3]?.total ?? 10,
-        wis: rolled[4]?.total ?? 10,
-        cha: rolled[5]?.total ?? 10,
-      },
-    }));
+  async function handleRollAll() {
+    setRolling(true);
+    setRollError(null);
+    try {
+      const response = await fetch(`/api/campaigns/${campaignId}/characters/ability-roll`, {
+        method: 'POST',
+      });
+      const data = await response.json();
+      if (!response.ok) {
+        setRollError(data?.error?.message ?? 'No s’ha pogut fer la tirada.');
+        return;
+      }
+      const rolled: RolledAbilityResult[] = data.roll.results;
+      onChange((prev) => ({
+        ...prev,
+        rolledPool: rolled,
+        baseAbilities: {
+          str: rolled[0].total,
+          dex: rolled[1].total,
+          con: rolled[2].total,
+          int: rolled[3].total,
+          wis: rolled[4].total,
+          cha: rolled[5].total,
+        },
+      }));
+    } catch {
+      setRollError('Error de connexió en fer la tirada.');
+    } finally {
+      setRolling(false);
+    }
   }
 
-  function handleStandardArraySwap(targetKey: AbilityKey, desiredValue: number) {
+  function handlePoolValueSwap(targetKey: AbilityKey, desiredValue: number) {
     onChange((prev) => {
       const next = { ...prev.baseAbilities };
       const currentVal = next[targetKey];
@@ -132,11 +158,22 @@ export function StepAbilities({ state, config, isGm, onChange }: StepAbilitiesPr
               <p className="text-xs text-[var(--rol-ink-secondary)]">
                 Llança 6 sèries de 4d6 descartant el menor i distribueix els resultats obtinguts.
               </p>
-              <Button size="sm" variant="secondary" onClick={handleRollAll}>
-                <Dices className="h-3.5 w-3.5" />
-                {state.rolledPool.length > 0 ? 'Tornar a tirar (4d6)' : 'Tirar 6 valors (4d6)'}
-              </Button>
+              {(isGm || state.rolledPool.length === 0) && (
+                <Button size="sm" variant="secondary" disabled={rolling} onClick={handleRollAll}>
+                  <Dices className="h-3.5 w-3.5" />
+                  {rolling
+                    ? 'Tirant…'
+                    : state.rolledPool.length > 0
+                      ? 'Tornar a tirar (4d6)'
+                      : 'Tirar 6 valors (4d6)'}
+                </Button>
+              )}
             </div>
+            {rollError && (
+              <p role="alert" className="text-xs text-[var(--rol-status-danger-ink)]">
+                {rollError}
+              </p>
+            )}
             {state.rolledPool.length > 0 && (
               <div className="flex flex-wrap gap-2">
                 {state.rolledPool.map((r, idx) => (
@@ -229,7 +266,7 @@ export function StepAbilities({ state, config, isGm, onChange }: StepAbilitiesPr
                     <select
                       id={`wizard-ab-${key}`}
                       value={baseVal ?? ''}
-                      onChange={(e) => handleStandardArraySwap(key, Number(e.target.value))}
+                      onChange={(e) => handlePoolValueSwap(key, Number(e.target.value))}
                       className="w-full rounded-[var(--rol-radius-sm)] border border-[var(--rol-border-strong)] bg-[var(--rol-bg-surface)] px-2.5 py-1.5 font-mono text-sm font-semibold"
                     >
                       {STANDARD_ARRAY_2014.map((v) => (
@@ -266,22 +303,19 @@ export function StepAbilities({ state, config, isGm, onChange }: StepAbilitiesPr
                     <select
                       id={`wizard-ab-${key}`}
                       value={baseVal ?? ''}
-                      onChange={(e) => {
-                        const val = Number(e.target.value);
-                        onChange((prev) => ({
-                          ...prev,
-                          baseAbilities: { ...prev.baseAbilities, [key]: val },
-                        }));
-                      }}
+                      onChange={(e) => handlePoolValueSwap(key, Number(e.target.value))}
                       className="w-full rounded-[var(--rol-radius-sm)] border border-[var(--rol-border-strong)] bg-[var(--rol-bg-surface)] px-2.5 py-1.5 font-mono text-sm font-semibold"
                     >
-                      <option value="">Selecciona…</option>
                       {Array.from(new Set(rolledValuesSorted)).map((v) => (
                         <option key={v} value={v}>
                           {v}
                         </option>
                       ))}
                     </select>
+                  ) : method === 'rolled_4d6_drop_lowest' && !isGm ? (
+                    <div className="rounded border border-[var(--rol-border-subtle)] bg-[var(--rol-bg-surface-alt)]/40 px-2.5 py-1.5 text-xs text-[var(--rol-ink-muted)]">
+                      Pendent de la tirada
+                    </div>
                   ) : (
                     <input
                       id={`wizard-ab-${key}`}

@@ -1,3 +1,4 @@
+import type { AbilityScoreMethod } from '@/domain/campaigns/creation-config';
 import {
   getAllowedOfficialAttackAbilities,
   getAllowedOfficialWeaponAbilities,
@@ -40,6 +41,12 @@ export type ProtectedOfficialCalculationPath =
   (typeof PROTECTED_OFFICIAL_CALCULATION_PATHS)[number];
 
 const PROTECTED_PATH_SET = new Set<string>(PROTECTED_OFFICIAL_CALCULATION_PATHS);
+
+/**
+ * Entry in `authorizedOverrideFields` by which the GM lets a player edit ability scores in a
+ * 4d6 campaign. `playerEditableFields` cannot express it: it lists `abilities` by default.
+ */
+export const ROLLED_ABILITIES_AUTHORIZATION = 'abilities';
 
 export type CharacterFieldPermissions = {
   playerEditableFields?: string[];
@@ -164,7 +171,39 @@ export function normalizeFieldPermissions(raw: unknown): NormalizedCharacterFiel
     gmOnlyFields,
     authorizedOverrideFields: rawAuthorizedOverrides.filter(
       (field) =>
-        PROTECTED_PATH_SET.has(field) && !matchesFieldOrAncestor(field, gmOnlySet)
+        (PROTECTED_PATH_SET.has(field) || field === ROLLED_ABILITIES_AUTHORIZATION) &&
+        !matchesFieldOrAncestor(field, gmOnlySet)
+    ),
+  };
+}
+
+/**
+ * Permissions that apply to a player given the campaign's ability method. In 4d6 campaigns
+ * ability scores are locked unless the GM authorized them; other methods are unaffected.
+ * Evaluation only: never persist the result.
+ */
+export function resolvePlayerPermissionsForMethod(
+  perms: NormalizedCharacterFieldPermissions,
+  method: AbilityScoreMethod
+): NormalizedCharacterFieldPermissions {
+  if (
+    method !== 'rolled_4d6_drop_lowest' ||
+    perms.authorizedOverrideFields.includes(ROLLED_ABILITIES_AUTHORIZATION)
+  ) {
+    return perms;
+  }
+  // A '*' grant keeps covering every section except abilities
+  const expanded = perms.playerEditableFields.includes('*')
+    ? [
+        ...perms.playerEditableFields.filter((field) => field !== '*'),
+        ...GM_GRANTABLE_PLAYER_FIELDS.map((field) => field.split('.')[0]),
+        'customFields',
+      ]
+    : perms.playerEditableFields;
+  return {
+    ...perms,
+    playerEditableFields: Array.from(new Set(expanded)).filter(
+      (field) => field.split('.')[0] !== 'abilities'
     ),
   };
 }

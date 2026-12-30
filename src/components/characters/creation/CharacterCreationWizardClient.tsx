@@ -224,6 +224,7 @@ export function CharacterCreationWizardClient({
           )}
           {step === 2 && (
             <StepAbilities
+              campaignId={campaign.id}
               state={state}
               config={config}
               isGm={canManage}

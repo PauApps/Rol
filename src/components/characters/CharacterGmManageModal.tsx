@@ -5,6 +5,7 @@ import {
   DEFAULT_PLAYER_EDITABLE_FIELDS,
   GM_GRANTABLE_PLAYER_FIELDS,
   PROTECTED_OFFICIAL_CALCULATION_PATHS,
+  ROLLED_ABILITIES_AUTHORIZATION,
 } from '@/domain/systems/dnd5e-2014';
 import { Button } from '@/components/ui/Button';
 import { TextareaField } from '@/components/ui/Field';
@@ -16,6 +17,7 @@ interface CharacterGmManageModalProps {
   onClose: () => void;
   campaignId: string;
   character: CharacterSheetRecord;
+  abilitiesNeedAuthorization?: boolean;
   onUpdated: (nextCharacter: CharacterSheetRecord) => void;
 }
 
@@ -88,6 +90,7 @@ export function CharacterGmManageModal({
   onClose,
   campaignId,
   character,
+  abilitiesNeedAuthorization = false,
   onUpdated,
 }: CharacterGmManageModalProps) {
   const [gmNotes, setGmNotes] = useState(character.gmNotes ?? '');
@@ -105,6 +108,20 @@ export function CharacterGmManageModal({
 
   function toggleInList(list: string[], setter: (next: string[]) => void, value: string) {
     setter(list.includes(value) ? list.filter((item) => item !== value) : [...list, value]);
+  }
+
+  function toggleEditableField(fieldPath: string, checked: boolean) {
+    if (fieldPath !== 'abilities' || !abilitiesNeedAuthorization) {
+      toggleInList(playerEditableFields, setPlayerEditableFields, fieldPath);
+      return;
+    }
+    setAuthorizedOverrideFields((prev) => {
+      const rest = prev.filter((field) => field !== ROLLED_ABILITIES_AUTHORIZATION);
+      return checked ? rest : [...rest, ROLLED_ABILITIES_AUTHORIZATION];
+    });
+    if (!checked && !playerEditableFields.includes(fieldPath)) {
+      setPlayerEditableFields([...playerEditableFields, fieldPath]);
+    }
   }
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
@@ -161,7 +178,11 @@ export function CharacterGmManageModal({
           </p>
           <div className="grid grid-cols-1 gap-1.5 max-h-40 overflow-y-auto rounded-[var(--rol-radius-md)] border border-[var(--rol-border-subtle)] bg-[var(--rol-bg-surface-alt)]/40 p-2.5 text-xs sm:grid-cols-2">
             {GM_GRANTABLE_PLAYER_FIELDS.map((fieldPath) => {
-              const checked = playerEditableFields.includes(fieldPath);
+              const checked =
+                playerEditableFields.includes(fieldPath) &&
+                (fieldPath !== 'abilities' ||
+                  !abilitiesNeedAuthorization ||
+                  authorizedOverrideFields.includes(ROLLED_ABILITIES_AUTHORIZATION));
               const blockedByGmOnly = gmOnlyFields.includes(fieldPath);
               return (
                 <label
@@ -172,13 +193,19 @@ export function CharacterGmManageModal({
                     type="checkbox"
                     checked={checked && !blockedByGmOnly}
                     disabled={blockedByGmOnly}
-                    onChange={() => toggleInList(playerEditableFields, setPlayerEditableFields, fieldPath)}
+                    onChange={() => toggleEditableField(fieldPath, checked)}
                   />
                   <span className="truncate">{SECTION_LABELS[fieldPath] ?? fieldPath}</span>
                 </label>
               );
             })}
           </div>
+          {abilitiesNeedAuthorization && (
+            <p className="text-[11px] text-[var(--rol-ink-muted)]">
+              Aquesta campanya usa la tirada 4d6: les característiques estan bloquejades per al
+              jugador fins que les autoritzis aquí.
+            </p>
+          )}
         </div>
 
         <div className="space-y-1.5">

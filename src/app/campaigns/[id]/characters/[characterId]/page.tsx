@@ -138,6 +138,8 @@ export default async function CharacterSheetPage({
           systemId: detail.campaign.systemId,
           systemName: detail.system?.shortName ?? detail.campaign.systemId,
           virtualDiceEnabled: detail.campaign.virtualDiceEnabled,
+          abilitiesNeedAuthorization:
+            detail.campaign.creationConfig.abilityScoreMethod === 'rolled_4d6_drop_lowest',
           canManage: detail.canManage,
           accessRole: detail.accessRole,
           members: detail.canManage
