@@ -24,6 +24,7 @@ import { computeCharacterResources, type ComputedCharacterResource } from './res
 import {
   HIT_DIE_SIZES,
   hitDieSizeToKey,
+  parseExplicitHitDicePool,
   sumHitDiceUsedByDie,
   type Dnd5e2014SheetData,
   type HitDieKey,
@@ -961,7 +962,10 @@ export function computeProgression(
   };
 }
 
-function buildHitDiceDisplay(sheet: Dnd5e2014SheetData): string | null {
+function buildHitDiceDisplay(
+  sheet: Dnd5e2014SheetData,
+  totalLevel: number
+): string | null {
   if (sheet.hitPoints.hitDice) {
     return sheet.hitPoints.hitDice;
   }
@@ -972,7 +976,19 @@ function buildHitDiceDisplay(sheet: Dnd5e2014SheetData): string | null {
       parts.push(`${cls.level}d${meta.hitDie}`);
     }
   }
-  return parts.length > 0 ? parts.join(' + ') : null;
+  if (parts.length > 0) {
+    return parts.join(' + ');
+  }
+  const parsedLegacy = parseExplicitHitDicePool(sheet.hitPoints.hitDice, totalLevel);
+  if (!parsedLegacy) {
+    return null;
+  }
+  const legacyParts: string[] = [];
+  for (const dieSize of HIT_DIE_SIZES) {
+    const count = parsedLegacy.get(dieSize);
+    if (count) legacyParts.push(`${count}d${dieSize}`);
+  }
+  return legacyParts.length > 0 ? legacyParts.join(' + ') : null;
 }
 
 export function computeHitDiceSummary(
@@ -988,6 +1004,16 @@ export function computeHitDiceSummary(
         Math.max(MIN_OFFICIAL_LEVEL_2014, Math.floor(cls.level))
       );
       totalsBySize.set(meta.hitDie, (totalsBySize.get(meta.hitDie) ?? 0) + lvl);
+    }
+  }
+
+  // Safe legacy fallback: only parse explicit canonical hitDice formulas that match totalLevel
+  if (totalsBySize.size === 0) {
+    const parsedLegacy = parseExplicitHitDicePool(sheet.hitPoints.hitDice, totalLevel);
+    if (parsedLegacy) {
+      for (const [dieSize, count] of parsedLegacy.entries()) {
+        totalsBySize.set(dieSize, count);
+      }
     }
   }
 
@@ -1028,7 +1054,7 @@ export function computeHitDiceSummary(
   }
 
   return {
-    display: buildHitDiceDisplay(sheet),
+    display: buildHitDiceDisplay(sheet, totalLevel),
     total: totalLevel,
     used: totalUsed,
     available: totalAvailable,

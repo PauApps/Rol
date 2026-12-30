@@ -12,6 +12,7 @@ import {
   SKILL_IDS,
   getClassEntry,
   getSubclassEntry,
+  resolveClassId,
   type AbilityKey,
   type SkillId,
 } from './catalog';
@@ -125,38 +126,68 @@ function buildFixedKeysNullableRollModeMap<TKey extends string>(keys: readonly T
   return z.object(shape).strict();
 }
 
-export const dnd5e2014ClassEntrySchema = z
-  .object({
-    classId: z.enum(CLASS_ID_VALUES),
-    customClassName: nullableTrimmedString(80).optional().default(null),
-    subclassId: nullableTrimmedString(80).optional().default(null),
-    customSubclassName: nullableTrimmedString(100).optional().default(null),
-    level: z
-      .number()
-      .int('El nivell de classe ha de ser un enter.')
-      .min(MIN_OFFICIAL_LEVEL_2014, 'El nivell mínim per classe és 1.')
-      .max(MAX_OFFICIAL_LEVEL_2014, 'El nivell màxim oficial de D&D 5e (2014) és 20.'),
-  })
-  .strict()
-  .superRefine((entry, ctx) => {
-    if (entry.classId === 'custom' && !entry.customClassName) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ['customClassName'],
-        message: 'Cal especificar el nom de la classe personalitzada.',
-      });
-    }
-    if (entry.subclassId) {
-      const subMeta = getSubclassEntry(entry.subclassId);
-      if (subMeta && subMeta.classId !== entry.classId) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          path: ['subclassId'],
-          message: `La subclasse "${subMeta.labelCa}" no correspon a la classe seleccionada.`,
-        });
+function preprocessOfficialClassAlias(raw: unknown): unknown {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return raw;
+  }
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.classId !== 'string') {
+    return raw;
+  }
+  const trimmedId = obj.classId.trim();
+  if (trimmedId === 'custom') {
+    if (typeof obj.customClassName === 'string') {
+      const resolved = resolveClassId(obj.customClassName);
+      if (resolved !== 'custom') {
+        return { ...obj, classId: resolved, customClassName: null };
       }
     }
-  });
+    return raw;
+  }
+  if (!CLASS_ID_SET.has(trimmedId)) {
+    const resolved = resolveClassId(trimmedId);
+    if (resolved !== 'custom') {
+      return { ...obj, classId: resolved, customClassName: null };
+    }
+  }
+  return raw;
+}
+
+export const dnd5e2014ClassEntrySchema = z.preprocess(
+  preprocessOfficialClassAlias,
+  z
+    .object({
+      classId: z.enum(CLASS_ID_VALUES),
+      customClassName: nullableTrimmedString(80).optional().default(null),
+      subclassId: nullableTrimmedString(80).optional().default(null),
+      customSubclassName: nullableTrimmedString(100).optional().default(null),
+      level: z
+        .number()
+        .int('El nivell de classe ha de ser un enter.')
+        .min(MIN_OFFICIAL_LEVEL_2014, 'El nivell mínim per classe és 1.')
+        .max(MAX_OFFICIAL_LEVEL_2014, 'El nivell màxim oficial de D&D 5e (2014) és 20.'),
+    })
+    .strict()
+    .superRefine((entry, ctx) => {
+      if (entry.classId === 'custom' && !entry.customClassName) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['customClassName'],
+          message: 'Cal especificar el nom de la classe personalitzada.',
+        });
+      }
+      if (entry.subclassId) {
+        const subMeta = getSubclassEntry(entry.subclassId);
+        if (subMeta && subMeta.classId !== entry.classId) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['subclassId'],
+            message: `La subclasse "${subMeta.labelCa}" no correspon a la classe seleccionada.`,
+          });
+        }
+      }
+    })
+);
 
 const classListSchema = z
   .array(dnd5e2014ClassEntrySchema)
@@ -329,41 +360,44 @@ export const dnd5e2014AsiEntrySchema = z
   })
   .strict();
 
-export const dnd5e2014LevelHistoryEntrySchema = z
-  .object({
-    id: z.string().trim().min(1).max(80),
-    level: z
-      .number()
-      .int()
-      .min(MIN_OFFICIAL_LEVEL_2014)
-      .max(MAX_OFFICIAL_LEVEL_2014),
-    classId: z.enum(CLASS_ID_VALUES),
-    customClassName: nullableTrimmedString(80).default(null),
-    subclassId: nullableTrimmedString(80).default(null),
-    hpGain: z.number().int().min(0).max(50).nullable().default(null),
-    notes: z.string().max(1000).default(''),
-    date: z.string().max(40).default(''),
-  })
-  .strict()
-  .superRefine((entry, ctx) => {
-    if (entry.classId === 'custom' && !entry.customClassName) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ['customClassName'],
-        message: 'L’entrada d’historial amb classe personalitzada requereix `customClassName`.',
-      });
-    }
-    if (entry.subclassId) {
-      const subMeta = getSubclassEntry(entry.subclassId);
-      if (subMeta && subMeta.classId !== entry.classId) {
+export const dnd5e2014LevelHistoryEntrySchema = z.preprocess(
+  preprocessOfficialClassAlias,
+  z
+    .object({
+      id: z.string().trim().min(1).max(80),
+      level: z
+        .number()
+        .int()
+        .min(MIN_OFFICIAL_LEVEL_2014)
+        .max(MAX_OFFICIAL_LEVEL_2014),
+      classId: z.enum(CLASS_ID_VALUES),
+      customClassName: nullableTrimmedString(80).default(null),
+      subclassId: nullableTrimmedString(80).default(null),
+      hpGain: z.number().int().min(0).max(50).nullable().default(null),
+      notes: z.string().max(1000).default(''),
+      date: z.string().max(40).default(''),
+    })
+    .strict()
+    .superRefine((entry, ctx) => {
+      if (entry.classId === 'custom' && !entry.customClassName) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
-          path: ['subclassId'],
-          message: `La subclasse "${subMeta.labelCa}" a l’historial no correspon a la classe "${entry.classId}".`,
+          path: ['customClassName'],
+          message: 'L’entrada d’historial amb classe personalitzada requereix `customClassName`.',
         });
       }
-    }
-  });
+      if (entry.subclassId) {
+        const subMeta = getSubclassEntry(entry.subclassId);
+        if (subMeta && subMeta.classId !== entry.classId) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['subclassId'],
+            message: `La subclasse "${subMeta.labelCa}" a l’historial no correspon a la classe "${entry.classId}".`,
+          });
+        }
+      }
+    })
+);
 
 const abilityScoreSchema = z
   .number()

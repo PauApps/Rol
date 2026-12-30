@@ -51,10 +51,8 @@ export function CharacterIdentityConfigModal({
   const [appearanceNotes, setAppearanceNotes] = useState(s.generalInfo.appearanceNotes ?? '');
   const [race, setRace] = useState(s.raceAndClass.race ?? '');
   const [subrace, setSubrace] = useState(s.raceAndClass.subrace ?? '');
-  const [classes, setClasses] = useState<Dnd5e2014ClassEntry[]>(
-    s.raceAndClass.classes.length > 0
-      ? s.raceAndClass.classes.map((c) => ({ ...c }))
-      : [{ classId: 'fighter', level: 1 }]
+  const [classes, setClasses] = useState<Dnd5e2014ClassEntry[]>(() =>
+    s.raceAndClass.classes.map((c) => ({ ...c }))
   );
   const [backgroundName, setBackgroundName] = useState(s.background.backgroundName ?? '');
   const [backstory, setBackstory] = useState(s.background.backstory ?? '');
@@ -383,7 +381,7 @@ export function CharacterIdentityConfigModal({
         <div className="space-y-2 border-t border-[var(--rol-border-subtle)] pt-3">
           <div className="flex items-center justify-between">
             <span className="text-xs font-semibold uppercase tracking-wide text-[var(--rol-ink-primary)]">
-              Classes i nivell (Total: {totalClassLevel} / 20)
+              Classes i nivell ({classes.length > 0 ? `Total: ${totalClassLevel} / 20` : 'Sense classe assignada'})
             </span>
             {canEditClasses && totalClassLevel < 20 && (
               <Button size="sm" variant="secondary" onClick={addClassRow}>
@@ -394,6 +392,14 @@ export function CharacterIdentityConfigModal({
           </div>
 
           <div className="space-y-2">
+            {classes.length === 0 && (
+              <p className="rounded border border-[var(--rol-border-subtle)] bg-[var(--rol-bg-surface-alt)]/40 px-3 py-2 text-xs text-[var(--rol-ink-muted)]">
+                Aquest personatge encara no té cap classe assignada.{' '}
+                {canEditClasses
+                  ? 'Prem «Afegir classe» per assignar la classe i activar la seva reserva de daus de cop.'
+                  : 'Demana al GM que assigni la classe del personatge.'}
+              </p>
+            )}
             {classes.map((cls, idx) => {
               const meta = getClassEntry(cls.classId);
               const subList = DND5E_SUBCLASSES.filter((sub) => sub.classId === cls.classId);

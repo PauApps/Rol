@@ -94,15 +94,36 @@
 
 ---
 
-## 5. Proves executades i resultats reals
+## 5. Revisió correctiva — Assignació i recuperació dels daus de cop per classe
 
-1. `npm.cmd run typecheck` → **0 errors (`ExitCode = 0`)**.
-2. `npm.cmd test` *(executat en aquest equip amb màscara d’afinitat CPU `0xF3` segons `PHASE_3C_3_PGLITE_TEST_FIX.md`)* → **15 fitxers passats (15/15), 55 proves passades (55/55) (`ExitCode = 0`, `59.22s`)**, incloent la prova de regressió de microsegons i concurrència real a `tests/phase3c4-rests-dice-custom-copy.test.ts`.
-3. `npm.cmd run build` → **Next.js 16.4.6 (Turbopack) compilat correctament (`ExitCode = 0`)** amb les 4 noves rutes API registrades.
+### Causa arrel identificada
+`RestModal.tsx` mostra `Disponibles: 1` a partir de `totalLevel - totalUsed` (`1`) i el missatge «Aquest personatge no té classes assignades amb reserva de daus de cop.» quan `computed.combat.hitDicePool.byDie` és buit. S’han trobat i corregit quatre causes concretes:
+1. **Resolució incompleta d’àlies de classe (`src/domain/systems/dnd5e-2014/catalog.ts`):** `CLASS_ALIAS_MAP` només cobria etiquetes parentitzades per a `sorcerer` i `warlock`, no per a la resta (p. ex. `Guerrer (Fighter)`, `Mag (Wizard)`, `Guerrer (d10)`, `Guerrer / Fighter`). Quan la campanya o l’usuari usaven noms bilingües, l’assistent els marcava com a `classId: 'custom'`, deixant `byDie: []`.
+2. **Manca de canonicalització en normalització i validació (`schema.ts` i `validation.ts`):** `normalizeDnd5e2014Sheet` deixava intactes `classId` no canònics o `{ classId: 'custom', customClassName: 'Guerrer (Fighter)' }`, de manera que `getClassEntry()` retornava `undefined`.
+3. **Estat fantasma a `CharacterIdentityConfigModal.tsx`:** per a personatges creats amb `classes: []`, el modal inicialitzava l’estat local a `[{ classId: 'fighter', level: 1 }]` i el mostrava bloquejat al jugador com si fos un Guerrer de nivell 1 sense desar-lo mai a BD.
+4. **Fitxes v1 amb `hitPoints.hitDice` explícit i `classes: []` (`schema.ts` i `rules.ts`):** no s’aprofitaven fórmules explícites i inequívoques (com `"1d10"`) que coincideixen amb `totalLevel`.
+
+### Fitxers modificats
+- `src/domain/systems/dnd5e-2014/catalog.ts`: `normalizeMatchText` col·lapsa espais; ampliat `CLASS_ALIAS_MAP`; `resolveClassId()` resol formats bilingües/parentitzats i metadades (`(d10)`, `(nivell 1)`) de manera conservadora sense inventar classes homebrew; afegit `canonicalizeClassReference()`; `getClassEntry()` resol àlies oficials.
+- `src/domain/systems/dnd5e-2014/schema.ts`: afegit `parseExplicitHitDicePool()`; canonicalització de `raceAndClass.classes` i `progression.levelHistory` (inclosa validació/resolució de subclasse); ampliació segura de `inferHitDiceUsedByDieFromClasses()` per a fórmules `hitDice` explícites amb una sola mida.
+- `src/domain/systems/dnd5e-2014/rules.ts`: `computeHitDiceSummary()` i `buildHitDiceDisplay()` recuperen de forma segura fórmules `hitPoints.hitDice` explícites que coincideixen amb `totalLevel` quan `totalsBySize` és buit, sense inventar dades.
+- `src/domain/systems/dnd5e-2014/validation.ts`: `preprocessOfficialClassAlias` a `dnd5e2014ClassEntrySchema` i `dnd5e2014LevelHistoryEntrySchema` (canonicalitza àlies oficials reconeguts, però continua rebutjant `classId` invàlids).
+- `src/components/characters/creation/wizard-state.ts`: `createInitialWizardState()` usa `resolveClassId()` sobre `allowedClasses`; `buildSheetPatchFromWizard()` canonicalitza classes oficials introduïdes en mode personalitzat i hi aplica PV, tirades de salvació i trets oficials.
+- `src/domain/systems/dnd5e-2014/character-copy.ts`: canonicalitza la classe principal copiada i inicialitza `hitPoints: { hitDiceUsed: 0, hitDiceUsedByDie: {} }`.
+- `src/components/characters/CharacterIdentityConfigModal.tsx`: elimina el `Guerrer 1` fantasma quan `classes` és buit i mostra un avís honest amb instrucció clara per assignar la classe.
+- `tests/phase3c4-hit-dice-assignment.test.ts`: nova suite de regressió amb 4 blocs que cobreixen els 8 casos obligatoris (Guerrer 1 `1d10`, Mag 1 `1d6`, multiclasse, descans curt sense/amb despesa, descans llarg, recuperació segura de fitxes antigues i còpies, i concurrència/doble consum).
 
 ---
 
-## 6. Limitacions pendents
+## 6. Proves executades i resultats reals
+
+1. `npm.cmd run typecheck` → **0 errors (`ExitCode = 0`)**.
+2. `npm.cmd test` *(executat en aquest equip amb màscara d’afinitat CPU `0xF3` segons `PHASE_3C_3_PGLITE_TEST_FIX.md`)* → **16 fitxers passats (16/16), 59 proves passades (59/59) (`ExitCode = 0`, `50.73s`)**, incloent `tests/phase3c4-hit-dice-assignment.test.ts` (4/4) i la regressió de microsegons a `tests/phase3c4-rests-dice-custom-copy.test.ts` (4/4).
+3. `npm.cmd run build` → **Next.js 16.4.6 (Turbopack) compilat correctament (`ExitCode = 0`)**.
+
+---
+
+## 7. Limitacions pendents
 
 - **Nivell de cansament (*exhaustion*):** el model `Dnd5e2014SheetData` actual no inclou un camp `exhaustionLevel` (s’ha evitat alterar l’esquema `.strict()` existent per no trencar compatibilitat). El modal de descans llarg ho indica explícitament; si s’hi vol donar suport, requerirà una ampliació dedicada del model de domini.
 - **Historial de dau virtual no persistent:** les tirades es perden en recarregar la pàgina (per disseny, sense persistència innecessària en aquesta fase).

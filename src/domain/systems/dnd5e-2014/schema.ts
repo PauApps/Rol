@@ -2,11 +2,13 @@ import type { GameSystemSectionDefinition } from '../types';
 import {
   ABILITY_KEYS,
   DND5E_SKILLS,
+  DND5E_SUBCLASSES,
   MAX_OFFICIAL_LEVEL_2014,
   MIN_OFFICIAL_LEVEL_2014,
+  canonicalizeClassReference,
   getClassEntry,
+  getSubclassEntry,
   normalizeMatchText,
-  resolveClassId,
   type AbilityKey,
   type SkillId,
 } from './catalog';
@@ -507,19 +509,74 @@ export function sumHitDiceUsedByDie(
 }
 
 /**
+ * Parses an explicit canonical D&D 5e (2014) hit dice formula such as `"1d10"` or `"2d10 + 1d6"`.
+ * Returns `null` when empty, unparseable, containing non-standard dice, or when its total count
+ * exceeds 20 or disagrees with `expectedTotalLevel`. Never invents data.
+ */
+export function parseExplicitHitDicePool(
+  rawHitDice: string | null | undefined,
+  expectedTotalLevel?: number
+): Map<HitDieSize, number> | null {
+  if (typeof rawHitDice !== 'string') return null;
+  const trimmed = rawHitDice.trim();
+  if (!trimmed) return null;
+
+  if (!/^\d+\s*d\s*(?:6|8|10|12)(?:\s*\+\s*\d+\s*d\s*(?:6|8|10|12))*$/i.test(trimmed)) {
+    return null;
+  }
+
+  const totals = new Map<HitDieSize, number>();
+  let totalCount = 0;
+  const termRegex = /(\d+)\s*d\s*(6|8|10|12)/gi;
+  let match: RegExpExecArray | null;
+  while ((match = termRegex.exec(trimmed)) !== null) {
+    const count = Number(match[1]);
+    const dieSize = Number(match[2]) as HitDieSize;
+    if (!Number.isInteger(count) || count <= 0) {
+      return null;
+    }
+    totalCount += count;
+    if (totalCount > MAX_OFFICIAL_LEVEL_2014) {
+      return null;
+    }
+    totals.set(dieSize, (totals.get(dieSize) ?? 0) + count);
+  }
+
+  if (totals.size === 0 || totalCount === 0) {
+    return null;
+  }
+  if (expectedTotalLevel !== undefined && totalCount !== expectedTotalLevel) {
+    return null;
+  }
+
+  return totals;
+}
+
+/**
  * Infers per-die spent hit dice ONLY when unambiguous (zero spent or all classes share one
- * single official hit-die size within capacity). Never invents missing multiclass die splits.
+ * single official hit-die size within capacity, or legacy explicit hitDice formula with a single
+ * die size). Never invents missing multiclass die splits.
  */
 export function inferHitDiceUsedByDieFromClasses(
   hitDiceUsed: number,
-  classes: readonly Dnd5e2014ClassEntry[]
+  classes: readonly Dnd5e2014ClassEntry[],
+  explicitHitDice?: string | null,
+  expectedTotalLevel?: number
 ): Dnd5e2014HitDiceUsedByDie | null {
   const safeUsed = Math.max(0, Math.floor(hitDiceUsed));
   if (safeUsed === 0) {
     return {};
   }
   if (classes.length === 0) {
-    return null;
+    const parsedPool = parseExplicitHitDicePool(explicitHitDice, expectedTotalLevel);
+    if (!parsedPool || parsedPool.size !== 1) {
+      return null;
+    }
+    const [[soleDieSize, totalForSole]] = Array.from(parsedPool.entries());
+    if (safeUsed > totalForSole) {
+      return null;
+    }
+    return { [hitDieSizeToKey(soleDieSize)]: safeUsed };
   }
 
   let soleDieSize: HitDieSize | null = null;
@@ -543,6 +600,40 @@ export function inferHitDiceUsedByDieFromClasses(
   }
 
   return { [hitDieSizeToKey(soleDieSize)]: safeUsed };
+}
+
+function normalizeSubclassForClass(
+  classId: string,
+  rawSubclassId: string | null,
+  rawCustomSubclassName: string | null
+): { subclassId: string | null; customSubclassName: string | null } {
+  if (rawSubclassId) {
+    const subMeta = getSubclassEntry(rawSubclassId);
+    if (subMeta && subMeta.classId !== classId) {
+      return {
+        subclassId: null,
+        customSubclassName: rawCustomSubclassName ?? subMeta.labelCa,
+      };
+    }
+    return {
+      subclassId: rawSubclassId,
+      customSubclassName: rawCustomSubclassName,
+    };
+  }
+
+  if (classId !== 'custom' && rawCustomSubclassName) {
+    const normSub = normalizeMatchText(rawCustomSubclassName);
+    const matchedSub = DND5E_SUBCLASSES.find(
+      (s) =>
+        s.classId === classId &&
+        (normalizeMatchText(s.id) === normSub || normalizeMatchText(s.labelCa) === normSub)
+    );
+    if (matchedSub) {
+      return { subclassId: matchedSub.id, customSubclassName: null };
+    }
+  }
+
+  return { subclassId: null, customSubclassName: rawCustomSubclassName };
 }
 
 function normalizeHitDiceUsedByDie(raw: unknown): Dnd5e2014HitDiceUsedByDie | null {
@@ -661,28 +752,35 @@ export function normalizeDnd5e2014Sheet(raw: unknown, fallbackName: string): Dnd
       .map((entry) => {
         const c = asObj(entry);
         const level = clampOfficialLevel(asNum(c.level, 1));
-        // Handle both v2 (`classId`) and v1 (`name`)
-        if (typeof c.classId === 'string' && c.classId.trim() !== '') {
-          return {
-            classId: c.classId.trim(),
-            customClassName: asNullableStr(c.customClassName),
-            subclassId: asNullableStr(c.subclassId),
-            customSubclassName: asNullableStr(c.customSubclassName),
-            level,
-          };
-        }
-        const legacyName = asNullableStr(c.name);
-        const resolvedId = legacyName ? resolveClassId(legacyName) : 'custom';
+        const rawId =
+          typeof c.classId === 'string' && c.classId.trim() !== '' ? c.classId : null;
+        const rawCustom = asNullableStr(c.customClassName) ?? asNullableStr(c.name);
+        const canon = canonicalizeClassReference(rawId, rawCustom);
+        const sub = normalizeSubclassForClass(
+          canon.classId,
+          asNullableStr(c.subclassId),
+          asNullableStr(c.customSubclassName) ?? asNullableStr(c.subclass)
+        );
         return {
-          classId: resolvedId,
-          customClassName: resolvedId === 'custom' ? legacyName : null,
-          subclassId: null,
-          customSubclassName: asNullableStr(c.subclass),
+          classId: canon.classId,
+          customClassName: canon.customClassName,
+          subclassId: sub.subclassId,
+          customSubclassName: sub.customSubclassName,
           level,
         };
       })
       .filter((c) => c.classId !== 'custom' || Boolean(c.customClassName)),
   };
+
+  const prog = asObj(src.progression);
+  const rawTotalLevel = asNullableNum(prog.totalLevel);
+  const summedClassLevels = base.raceAndClass.classes.reduce((sum, c) => sum + c.level, 0);
+  const effectiveTotalLevel =
+    base.raceAndClass.classes.length > 0
+      ? clampOfficialLevel(summedClassLevels)
+      : rawTotalLevel !== null
+        ? clampOfficialLevel(rawTotalLevel)
+        : 1;
 
   const abilities = asObj(src.abilities);
   for (const key of ABILITY_KEYS) {
@@ -728,11 +826,17 @@ export function normalizeDnd5e2014Sheet(raw: unknown, fallbackName: string): Dnd
 
   const hp = asObj(src.hitPoints);
   const ds = asObj(hp.deathSaves);
+  const rawHitDice = asNullableStr(hp.hitDice);
   const rawHitDiceUsed = Math.max(0, Math.floor(asNum(hp.hitDiceUsed, 0)));
   const normalizedByDie =
     hp.hitDiceUsedByDie !== undefined && hp.hitDiceUsedByDie !== null
       ? normalizeHitDiceUsedByDie(hp.hitDiceUsedByDie)
-      : inferHitDiceUsedByDieFromClasses(rawHitDiceUsed, base.raceAndClass.classes);
+      : inferHitDiceUsedByDieFromClasses(
+          rawHitDiceUsed,
+          base.raceAndClass.classes,
+          rawHitDice,
+          effectiveTotalLevel
+        );
   const resolvedHitDiceUsed =
     normalizedByDie !== null ? sumHitDiceUsedByDie(normalizedByDie) : rawHitDiceUsed;
 
@@ -740,7 +844,7 @@ export function normalizeDnd5e2014Sheet(raw: unknown, fallbackName: string): Dnd
     max: asNullableNum(hp.max),
     current: asNullableNum(hp.current),
     temporary: asNullableNum(hp.temporary),
-    hitDice: asNullableStr(hp.hitDice),
+    hitDice: rawHitDice,
     hitDiceUsed: resolvedHitDiceUsed,
     hitDiceUsedByDie: normalizedByDie,
     deathSaves: {
@@ -967,9 +1071,6 @@ export function normalizeDnd5e2014Sheet(raw: unknown, fallbackName: string): Dnd
     });
   }
 
-  const prog = asObj(src.progression);
-  const rawTotalLevel = asNullableNum(prog.totalLevel);
-  const summedClassLevels = base.raceAndClass.classes.reduce((sum, c) => sum + c.level, 0);
   base.progression = {
     totalLevel:
       base.raceAndClass.classes.length > 0
@@ -992,12 +1093,20 @@ export function normalizeDnd5e2014Sheet(raw: unknown, fallbackName: string): Dnd
       ? prog.levelHistory
           .map((rawEntry, idx) => {
             const h = asObj(rawEntry);
+            const canon = canonicalizeClassReference(
+              asNullableStr(h.classId),
+              asNullableStr(h.customClassName)
+            );
+            const rawSubId = asNullableStr(h.subclassId);
+            const subMeta = rawSubId ? getSubclassEntry(rawSubId) : undefined;
+            const validSubclassId =
+              subMeta && subMeta.classId !== canon.classId ? null : rawSubId;
             return {
               id: asStr(h.id, `lh-${idx + 1}`),
               level: clampOfficialLevel(asNum(h.level, 1)),
-              classId: asNullableStr(h.classId) ?? 'custom',
-              customClassName: asNullableStr(h.customClassName),
-              subclassId: asNullableStr(h.subclassId),
+              classId: canon.classId,
+              customClassName: canon.customClassName,
+              subclassId: validSubclassId,
               hpGain: asNullableNum(h.hpGain),
               notes: asStr(h.notes),
               date: asStr(h.date),

@@ -17,6 +17,8 @@ import {
   getRaceEntry,
   getSubclassEntry,
   getSubraceEntry,
+  normalizeMatchText,
+  resolveClassId,
   type AbilityKey,
   type ComputedDnd5e2014Snapshot,
   type Dnd5e2014AbilityScores,
@@ -204,14 +206,20 @@ export function createInitialWizardState(config: CampaignCreationConfig): Charac
   const raceObj = getRaceEntry(raceId);
   const subraceId = raceObj?.subraces[0]?.id ?? '';
 
-  const firstAllowedClass =
-    config.allowedClasses.length > 0
-      ? DND5E_CLASSES.find(
-          (c) =>
-            c.id === config.allowedClasses[0].toLowerCase() ||
-            c.labelCa.toLowerCase().includes(config.allowedClasses[0].toLowerCase())
-        )
-      : undefined;
+  let firstAllowedClass: (typeof DND5E_CLASSES)[number] | undefined;
+  for (const allowed of config.allowedClasses) {
+    const resolved = resolveClassId(allowed);
+    if (resolved !== 'custom') {
+      firstAllowedClass = getClassEntry(resolved);
+      if (firstAllowedClass) break;
+    }
+    const normAllowed = normalizeMatchText(allowed);
+    const byLabel = DND5E_CLASSES.find((c) => normalizeMatchText(c.labelCa) === normAllowed);
+    if (byLabel) {
+      firstAllowedClass = byLabel;
+      break;
+    }
+  }
   const classId = firstAllowedClass?.id ?? 'fighter';
 
   const firstAllowedBg =
@@ -354,18 +362,22 @@ export function buildSheetPatchFromWizard(
   const race = state.raceMode === 'catalog' ? getRaceEntry(state.raceId) : undefined;
   const subrace = getSubraceEntry(race, state.subraceId);
   const bg = state.backgroundMode === 'catalog' ? getBackgroundEntry(state.backgroundId) : undefined;
-  const classMeta = state.classMode === 'official' ? getClassEntry(state.classId) : undefined;
+  const resolvedCustomClassId =
+    state.classMode === 'custom' ? resolveClassId(state.customClassName) : 'custom';
+  const effectiveClassId =
+    state.classMode === 'official' ? state.classId : resolvedCustomClassId;
+  const isEffectiveOfficial = effectiveClassId !== 'custom';
+  const classMeta = isEffectiveOfficial ? getClassEntry(effectiveClassId) : undefined;
   const subclassMeta =
     classMeta && state.level >= classMeta.subclassLevel && state.subclassId
       ? getSubclassEntry(state.subclassId)
       : undefined;
-  const classRule = state.classMode === 'official' ? getClassCreationRule(state.classId) : undefined;
+  const classRule = isEffectiveOfficial ? getClassCreationRule(effectiveClassId) : undefined;
 
   const finalAbilities = getWizardFinalAbilities(state, config.abilityScoreMethod, isGm);
-  const officialHp =
-    state.classMode === 'official'
-      ? calculateStartingHitPoints(state.classId, state.level, finalAbilities.con, subrace?.id)
-      : 8;
+  const officialHp = isEffectiveOfficial
+    ? calculateStartingHitPoints(effectiveClassId, state.level, finalAbilities.con, subrace?.id)
+    : 8;
   const resolvedHpMax =
     state.hpMode === 'custom' && state.customHpMax !== null ? state.customHpMax : officialHp;
 
@@ -432,7 +444,7 @@ export function buildSheetPatchFromWizard(
       traits.push({
         id: `init-trait-${tIdx++}`,
         name: `Estil de combat: ${fs.labelCa}`,
-        source: `Classe (${classMeta?.labelCa ?? state.classId})`,
+        source: `Classe (${classMeta?.labelCa ?? effectiveClassId})`,
         levelUnlocked: classRule.fightingStyleLevel,
         description: fs.descriptionCa,
       });
@@ -474,9 +486,9 @@ export function buildSheetPatchFromWizard(
           ? (subrace?.labelCa ?? null)
           : state.customSubrace.trim() || null,
       classes: [
-        state.classMode === 'official'
+        isEffectiveOfficial
           ? {
-              classId: state.classId,
+              classId: effectiveClassId,
               subclassId: subclassMeta?.id ?? null,
               customSubclassName:
                 !subclassMeta && state.customSubclassName.trim()

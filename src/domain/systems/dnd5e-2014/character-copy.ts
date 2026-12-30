@@ -1,4 +1,4 @@
-import { getClassEntry } from './catalog';
+import { canonicalizeClassReference, getClassEntry } from './catalog';
 import type { Dnd5e2014SheetData } from './schema';
 import type { Dnd5e2014SheetPatchInput } from './validation';
 
@@ -44,6 +44,10 @@ export function buildSelectiveCharacterCopyPatch(
     generalInfo: {
       name: resolvedName.trim(),
     },
+    hitPoints: {
+      hitDiceUsed: 0,
+      hitDiceUsedByDie: {},
+    },
     progression: {
       totalLevel: safeLevel,
       experiencePoints: 0,
@@ -75,7 +79,8 @@ export function buildSelectiveCharacterCopyPatch(
 
   if (sections.initialClass && sourceSheet.raceAndClass.classes.length > 0) {
     const primaryClass = sourceSheet.raceAndClass.classes[0];
-    const classMeta = getClassEntry(primaryClass.classId);
+    const canon = canonicalizeClassReference(primaryClass.classId, primaryClass.customClassName);
+    const classMeta = getClassEntry(canon.classId);
     const keepSubclass =
       classMeta !== undefined ? classMeta.subclassLevel <= safeLevel : safeLevel >= 3;
 
@@ -83,8 +88,8 @@ export function buildSelectiveCharacterCopyPatch(
       ...patch.raceAndClass,
       classes: [
         {
-          classId: primaryClass.classId,
-          customClassName: primaryClass.customClassName ?? null,
+          classId: canon.classId,
+          customClassName: canon.customClassName,
           subclassId: keepSubclass ? (primaryClass.subclassId ?? null) : null,
           customSubclassName: keepSubclass ? (primaryClass.customSubclassName ?? null) : null,
           level: safeLevel,

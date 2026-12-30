@@ -473,21 +473,27 @@ export function normalizeMatchText(raw: string): string {
     .trim()
     .toLowerCase()
     .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '');
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ');
 }
 
 const CLASS_ALIAS_MAP: Record<string, string> = {
   barbarian: 'barbarian',
   barbar: 'barbarian',
+  barbaro: 'barbarian',
   bard: 'bard',
+  bardo: 'bard',
   cleric: 'cleric',
   clergue: 'cleric',
+  clerigo: 'cleric',
   druid: 'druid',
   druida: 'druid',
   fighter: 'fighter',
   guerrer: 'fighter',
+  guerrero: 'fighter',
   monk: 'monk',
   monjo: 'monk',
+  monje: 'monk',
   paladin: 'paladin',
   paladi: 'paladin',
   ranger: 'ranger',
@@ -495,28 +501,108 @@ const CLASS_ALIAS_MAP: Record<string, string> = {
   rogue: 'rogue',
   murri: 'rogue',
   picar: 'rogue',
+  picaro: 'rogue',
   sorcerer: 'sorcerer',
   'bruixot innat': 'sorcerer',
   'bruixot innat (sorcerer)': 'sorcerer',
+  hechicero: 'sorcerer',
   warlock: 'warlock',
   'bruixot de pacte': 'warlock',
   'bruixot de pacte (warlock)': 'warlock',
+  brujo: 'warlock',
   wizard: 'wizard',
   mag: 'wizard',
+  mago: 'wizard',
 };
 
+function lookupClassAliasToken(token: string): string {
+  const normalized = normalizeMatchText(token);
+  if (!normalized || normalized === 'custom') return 'custom';
+  return CLASS_ALIAS_MAP[normalized] ?? 'custom';
+}
+
+export function resolveClassId(raw: string): string {
+  const normalized = normalizeMatchText(raw);
+  if (!normalized || normalized === 'custom') return 'custom';
+
+  const direct = CLASS_ALIAS_MAP[normalized];
+  if (direct) return direct;
+
+  // Bilingual or metadata-annotated names: e.g. "Guerrer (Fighter)", "Fighter (Guerrer)", "Guerrer (d10)", "Guerrer (nivell 1)"
+  const parenMatch = /^([^(]+)\(([^)]+)\)$/.exec(normalized);
+  if (parenMatch) {
+    const prefix = lookupClassAliasToken(parenMatch[1]);
+    const innerRaw = parenMatch[2].trim();
+    const inner = lookupClassAliasToken(innerRaw);
+    if (
+      prefix !== 'custom' &&
+      (inner === prefix ||
+        /^(?:dau\s*)?d(?:6|8|10|12)$/.test(innerRaw) ||
+        /^(?:nivell|level|lvl\.?)\s*\d+$/.test(innerRaw))
+    ) {
+      return prefix;
+    }
+  }
+
+  // Separator bilingual names: e.g. "Guerrer / Fighter" or "Guerrer - Fighter"
+  const sepParts = normalized
+    .split(/\s*(?:\/|-|–|—)\s*/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (sepParts.length === 2) {
+    const left = lookupClassAliasToken(sepParts[0]);
+    const right = lookupClassAliasToken(sepParts[1]);
+    if (left !== 'custom' && left === right) {
+      return left;
+    }
+  }
+
+  return 'custom';
+}
+
+export function canonicalizeClassReference(
+  rawClassId: string | null | undefined,
+  rawCustomClassName?: string | null
+): { classId: string; customClassName: string | null } {
+  const id = typeof rawClassId === 'string' ? rawClassId.trim() : '';
+  const custom =
+    typeof rawCustomClassName === 'string' && rawCustomClassName.trim() !== ''
+      ? rawCustomClassName.trim()
+      : null;
+
+  if (id !== '' && id.toLowerCase() !== 'custom') {
+    if (CLASS_BY_ID.has(id)) {
+      return { classId: id, customClassName: null };
+    }
+    const resolvedFromId = resolveClassId(id);
+    if (resolvedFromId !== 'custom') {
+      return { classId: resolvedFromId, customClassName: null };
+    }
+    return { classId: 'custom', customClassName: custom ?? id };
+  }
+
+  if (custom !== null) {
+    const resolvedFromCustom = resolveClassId(custom);
+    if (resolvedFromCustom !== 'custom') {
+      return { classId: resolvedFromCustom, customClassName: null };
+    }
+    return { classId: 'custom', customClassName: custom };
+  }
+
+  return { classId: 'custom', customClassName: null };
+}
+
 export function getClassEntry(classId: string): ClassCatalogEntry | undefined {
-  return CLASS_BY_ID.get(classId);
+  const direct = CLASS_BY_ID.get(classId);
+  if (direct) return direct;
+  if (!classId || classId === 'custom') return undefined;
+  const resolved = resolveClassId(classId);
+  return resolved !== 'custom' ? CLASS_BY_ID.get(resolved) : undefined;
 }
 
 export function getSubclassEntry(subclassId: string | null | undefined): SubclassCatalogEntry | undefined {
   if (!subclassId) return undefined;
   return SUBCLASS_BY_ID.get(subclassId);
-}
-
-export function resolveClassId(raw: string): string {
-  const normalized = normalizeMatchText(raw);
-  return CLASS_ALIAS_MAP[normalized] ?? 'custom';
 }
 
 export function getHitDieAverageGain(hitDie: 6 | 8 | 10 | 12): number {
