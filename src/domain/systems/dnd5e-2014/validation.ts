@@ -1185,6 +1185,20 @@ export const copyCharacterRequestSchema = z
 
 export type CopyCharacterRequestInput = z.infer<typeof copyCharacterRequestSchema>;
 
+export const restoreCharacterRevisionRequestSchema = z
+  .object({
+    targetBatchId: z.string().trim().min(1, 'Cal indicar la revisió a restaurar.').max(120),
+    position: z.enum(['after', 'before']).default('after'),
+    expectedUpdatedAt: z.string().trim().min(1).max(40).optional(),
+    reason: z.string().trim().max(500).optional(),
+    sessionRef: z.string().trim().max(120).optional(),
+  })
+  .strict();
+
+export type RestoreCharacterRevisionRequestInput = z.infer<
+  typeof restoreCharacterRevisionRequestSchema
+>;
+
 function applyNumericMapPatch<TKey extends string>(
   current: Record<string, number>,
   patch: Partial<Record<TKey, number | null>> | undefined

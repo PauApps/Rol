@@ -7,6 +7,7 @@ import { AlertTriangle, ArrowLeft, CheckCircle2, RotateCcw, Save } from 'lucide-
 import { Button } from '@/components/ui/Button';
 import { CharacterGmManageModal } from './CharacterGmManageModal';
 import { CharacterHeader } from './CharacterHeader';
+import { CharacterHistorySection } from './CharacterHistorySection';
 import { CharacterIdentityConfigModal } from './CharacterIdentityConfigModal';
 import { CharacterTabNav } from './CharacterTabNav';
 import { CopyCharacterModal } from './CopyCharacterModal';
@@ -57,6 +58,7 @@ export function CharacterSheetClient({
   const [diceModalOpen, setDiceModalOpen] = useState(false);
   const [diceHistory, setDiceHistory] = useState<VirtualDiceHistoryItem[]>([]);
   const [copyModalOpen, setCopyModalOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const inFlightRef = useRef(false);
 
   const access = useMemo(
@@ -182,6 +184,18 @@ export function CharacterSheetClient({
         onOpenCopy={
           access.canEdit && (campaign.copyTargetCampaigns?.length ?? 0) > 0
             ? () => setCopyModalOpen(true)
+            : undefined
+        }
+        onOpenHistory={
+          campaign.canManage
+            ? () => {
+                setHistoryOpen(true);
+                requestAnimationFrame(() => {
+                  document
+                    .getElementById('character-history-section')
+                    ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                });
+              }
             : undefined
         }
         onOpenGmManage={campaign.canManage ? () => setGmModalOpen(true) : undefined}
@@ -313,6 +327,28 @@ export function CharacterSheetClient({
             setSaveError(null);
             setSaveSuccess(
               `Pujada de nivell aplicada: nivell total ${nextCharacter.computed.totalLevel}.`
+            );
+            router.refresh();
+          }}
+          onSyncFromServer={handleSyncFromServer}
+        />
+      )}
+
+      {/* Historial de revisions i restauració no destructiva (exclusiu del GM) */}
+      {campaign.canManage && (
+        <CharacterHistorySection
+          campaignId={campaign.id}
+          character={character}
+          open={historyOpen}
+          hasUnsavedChanges={builtPatch.hasChanges}
+          onToggleOpen={() => setHistoryOpen((prev) => !prev)}
+          onRestored={(nextCharacter, nextWarnings, restoredVersionNumber) => {
+            setCharacter(nextCharacter);
+            setDraft(createDraftFromCharacter(nextCharacter));
+            setWarnings(nextWarnings);
+            setSaveError(null);
+            setSaveSuccess(
+              `Versió #${restoredVersionNumber} restaurada correctament com a nova revisió.`
             );
             router.refresh();
           }}

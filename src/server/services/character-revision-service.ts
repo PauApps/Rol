@@ -16,9 +16,124 @@ export type CharacterRevisionOperation =
   | 'character.long_rest'
   | 'character.custom_field_created'
   | 'character.custom_field_updated'
-  | 'character.custom_field_deleted';
+  | 'character.custom_field_deleted'
+  | 'character.revision_restored';
 
 export const REVISION_OPERATION_PATH = '$operation';
+
+const REVISION_OPERATION_LABELS_CA: Record<string, string> = {
+  'character.base_created': 'Creació del personatge',
+  'character.copied_from_campaign': 'Còpia des d’una altra campanya',
+  'character.updated': 'Modificació de la fitxa',
+  'character.leveled_up': 'Pujada de nivell',
+  'character.owner_changed': 'Canvi de propietari',
+  'character.short_rest': 'Descans curt',
+  'character.long_rest': 'Descans llarg',
+  'character.custom_field_created': 'Camp personalitzat creat',
+  'character.custom_field_updated': 'Camp personalitzat actualitzat',
+  'character.custom_field_deleted': 'Camp personalitzat eliminat',
+  'character.revision_restored': 'Restauració de versió anterior',
+};
+
+const REVISION_FIELD_LABELS_CA: Record<string, string> = {
+  name: 'Nom del personatge',
+  memberId: 'Propietari assignat',
+  gmNotes: 'Notes privades del GM',
+  fieldPermissions: 'Permisos de camps',
+  sheetData: 'Fitxa completa inicial',
+  attacks: 'Atacs',
+  inventory: 'Inventari',
+  traitsAndFeatures: 'Trets i aptituds',
+  spells: 'Conjurs',
+  spellSlotsUsed: 'Espais de conjur gastats',
+  spellSlotOverrides: 'Excepcions d’espais de conjur',
+  resourceUsage: 'Ús de recursos',
+  customResources: 'Recursos personalitzats',
+  'generalInfo.name': 'Nom (fitxa)',
+  'generalInfo.playerName': 'Nom del jugador',
+  'generalInfo.alignment': 'Alineament',
+  'generalInfo.faith': 'Fe / Deïtat',
+  'generalInfo.age': 'Edat',
+  'generalInfo.size': 'Mida',
+  'generalInfo.senses': 'Sentits',
+  'generalInfo.appearanceNotes': 'Descripció i aspecte',
+  'raceAndClass.race': 'Raça',
+  'raceAndClass.subrace': 'Subraça',
+  'raceAndClass.classes': 'Classes i nivells',
+  'abilities.str': 'Força (FOR)',
+  'abilities.dex': 'Destresa (DES)',
+  'abilities.con': 'Constitució (CON)',
+  'abilities.int': 'Intel·ligència (INT)',
+  'abilities.wis': 'Saviesa (SAV)',
+  'abilities.cha': 'Carisma (CAR)',
+  'savingThrows.proficient': 'Salvacions competents',
+  'savingThrows.overrides': 'Excepcions de salvació',
+  'savingThrows.rollModes': 'Modes de tirada de salvació',
+  'skills.proficient': 'Habilitats competents',
+  'skills.expertise': 'Habilitats amb expertesa',
+  'skills.halfProficient': 'Mitja competència',
+  'skills.overrides': 'Excepcions d’habilitat',
+  'skills.rollModes': 'Modes de tirada d’habilitat',
+  'proficiencies.armor': 'Competències d’armadura',
+  'proficiencies.weapons': 'Competències d’arma',
+  'proficiencies.tools': 'Competències d’eines',
+  'proficiencies.languages': 'Idiomes',
+  'hitPoints.max': 'Punts de cop màxims',
+  'hitPoints.current': 'Punts de cop actuals',
+  'hitPoints.temporary': 'Punts de cop temporals',
+  'hitPoints.hitDice': 'Daus de cop (text)',
+  'hitPoints.hitDiceUsed': 'Daus de cop gastats',
+  'hitPoints.hitDiceUsedByDie': 'Daus de cop gastats per mida',
+  'hitPoints.deathSaves': 'Salvacions contra mort',
+  'armorClass.override': 'Excepció de CA',
+  'armorClass.unarmoredFormula': 'Fórmula sense armadura',
+  'armorClass.notes': 'Notes de CA',
+  'initiative.override': 'Excepció d’iniciativa',
+  'initiative.bonus': 'Bonificació d’iniciativa',
+  'speed.walk': 'Velocitat a peu',
+  'speed.fly': 'Velocitat volant',
+  'speed.swim': 'Velocitat nedant',
+  'speed.climb': 'Velocitat escalant',
+  'attunement.limitOverride': 'Excepció de límit de sintonització',
+  'currency.cp': 'Monedes de coure (mc)',
+  'currency.sp': 'Monedes de plata (mp)',
+  'currency.ep': 'Monedes d’electre (me)',
+  'currency.gp': 'Monedes d’or (mo)',
+  'currency.pp': 'Monedes de platí (mplat)',
+  'spellcasting.abilityOverride': 'Excepció d’atribut de conjuració',
+  'spellcasting.saveDcOverride': 'Excepció de CD de conjur',
+  'spellcasting.attackBonusOverride': 'Excepció d’atac de conjur',
+  'spellcasting.sourceOverrides': 'Excepcions de conjuració per classe',
+  'spellcasting.usesSpellbook': 'Usa llibre de conjurs',
+  'spellcasting.notes': 'Notes de màgia',
+  'progression.totalLevel': 'Nivell total',
+  'progression.experiencePoints': 'Punts d’experiència (PE)',
+  'progression.inspiration': 'Inspiració',
+  'progression.abilityScoreImprovements': 'Millores de característica (ASI)',
+  'progression.levelHistory': 'Historial de nivells',
+  'background.backgroundName': 'Antecedent',
+  'background.personalityTraits': 'Trets de personalitat',
+  'background.ideals': 'Ideals',
+  'background.bonds': 'Vincles',
+  'background.flaws': 'Defectes',
+  'background.backstory': 'Història personal',
+  'background.sessionNotes': 'Diari de sessions',
+  'background.additionalNotes': 'Notes addicionals',
+};
+
+export function formatRevisionOperationLabelCa(operation: string): string {
+  return REVISION_OPERATION_LABELS_CA[operation] ?? 'Modificació de la fitxa';
+}
+
+export function formatRevisionFieldLabelCa(fieldPath: string): string {
+  if (REVISION_FIELD_LABELS_CA[fieldPath]) {
+    return REVISION_FIELD_LABELS_CA[fieldPath];
+  }
+  if (fieldPath.startsWith('customFields.')) {
+    return `Camp personalitzat: ${fieldPath.slice('customFields.'.length)}`;
+  }
+  return fieldPath;
+}
 
 export interface CharacterRevisionStateSnapshot {
   name: string;

@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, type FormEvent } from 'react';
+import { useMemo, useState, type FormEvent } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import {
@@ -51,7 +51,13 @@ export interface CampaignDetailInvitationDto {
 export interface CampaignActivityDto {
   id: string;
   action: string;
+  actionLabelCa?: string;
+  category?: 'character' | 'player' | 'campaign';
   targetType: string;
+  actorDisplayName?: string;
+  characterId?: string | null;
+  characterName?: string | null;
+  detailSummaryCa?: string | null;
   createdAt: string;
 }
 
@@ -149,6 +155,48 @@ export function CampaignDetailClient({
 
   // Vinculació d'identitat de convidat
   const [linkModalOpen, setLinkModalOpen] = useState(false);
+
+  // Filtres bàsics d'activitat
+  const [activityCategory, setActivityCategory] = useState<'all' | 'character' | 'player' | 'campaign'>('all');
+  const [activityCharacterFilter, setActivityCharacterFilter] = useState<string>('all');
+  const [activityAuthorFilter, setActivityAuthorFilter] = useState<string>('all');
+
+  const activityCharacters = useMemo(() => {
+    const names = new Map<string, string>();
+    for (const item of recentActivity) {
+      if (item.characterName) {
+        const key = item.characterId ?? item.characterName;
+        names.set(key, item.characterName);
+      }
+    }
+    return Array.from(names.entries()).map(([key, label]) => ({ key, label }));
+  }, [recentActivity]);
+
+  const activityAuthors = useMemo(() => {
+    const authors = new Set<string>();
+    for (const item of recentActivity) {
+      if (item.actorDisplayName) authors.add(item.actorDisplayName);
+    }
+    return Array.from(authors).sort((a, b) => a.localeCompare(b, 'ca'));
+  }, [recentActivity]);
+
+  const filteredActivity = useMemo(
+    () =>
+      recentActivity.filter((item) => {
+        if (activityCategory !== 'all' && item.category !== activityCategory) {
+          return false;
+        }
+        if (activityCharacterFilter !== 'all') {
+          const itemKey = item.characterId ?? item.characterName ?? '';
+          if (itemKey !== activityCharacterFilter) return false;
+        }
+        if (activityAuthorFilter !== 'all' && item.actorDisplayName !== activityAuthorFilter) {
+          return false;
+        }
+        return true;
+      }),
+    [recentActivity, activityCategory, activityCharacterFilter, activityAuthorFilter]
+  );
 
   // Personatges base (creació i inspecció/edició controlada)
   const [newCharName, setNewCharName] = useState('');
@@ -827,20 +875,108 @@ export function CampaignDetailClient({
           subtitle="Registre d’esdeveniments d’aquesta campanya."
           actions={<Activity className="h-4 w-4 text-[var(--rol-ink-muted)]" />}
         >
-          {recentActivity.length === 0 ? (
-            <p className="text-sm text-[var(--rol-ink-muted)]">Sense activitat registrada.</p>
+          {recentActivity.length > 0 && (
+            <div className="mb-3 grid gap-2 sm:grid-cols-3">
+              <div>
+                <label htmlFor="activity-filter-category" className="mb-0.5 block text-[10px] font-semibold uppercase tracking-wide text-[var(--rol-ink-muted)]">
+                  Categoria
+                </label>
+                <select
+                  id="activity-filter-category"
+                  value={activityCategory}
+                  onChange={(e) =>
+                    setActivityCategory(
+                      e.target.value as 'all' | 'character' | 'player' | 'campaign'
+                    )
+                  }
+                  className="w-full rounded border border-[var(--rol-border-default)] bg-[var(--rol-bg-surface)] px-2 py-1 text-xs"
+                >
+                  <option value="all">Totes</option>
+                  <option value="character">Personatges</option>
+                  <option value="player">Jugadors</option>
+                  <option value="campaign">Campanya</option>
+                </select>
+              </div>
+              <div>
+                <label htmlFor="activity-filter-character" className="mb-0.5 block text-[10px] font-semibold uppercase tracking-wide text-[var(--rol-ink-muted)]">
+                  Personatge
+                </label>
+                <select
+                  id="activity-filter-character"
+                  value={activityCharacterFilter}
+                  onChange={(e) => setActivityCharacterFilter(e.target.value)}
+                  className="w-full rounded border border-[var(--rol-border-default)] bg-[var(--rol-bg-surface)] px-2 py-1 text-xs"
+                >
+                  <option value="all">Tots</option>
+                  {activityCharacters.map((ch) => (
+                    <option key={ch.key} value={ch.key}>
+                      {ch.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label htmlFor="activity-filter-author" className="mb-0.5 block text-[10px] font-semibold uppercase tracking-wide text-[var(--rol-ink-muted)]">
+                  Autor
+                </label>
+                <select
+                  id="activity-filter-author"
+                  value={activityAuthorFilter}
+                  onChange={(e) => setActivityAuthorFilter(e.target.value)}
+                  className="w-full rounded border border-[var(--rol-border-default)] bg-[var(--rol-bg-surface)] px-2 py-1 text-xs"
+                >
+                  <option value="all">Tots</option>
+                  {activityAuthors.map((author) => (
+                    <option key={author} value={author}>
+                      {author}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+          )}
+
+          {filteredActivity.length === 0 ? (
+            <p className="text-sm text-[var(--rol-ink-muted)]">
+              {recentActivity.length === 0
+                ? 'Sense activitat registrada.'
+                : 'Cap esdeveniment coincideix amb els filtres seleccionats.'}
+            </p>
           ) : (
-            <ul className="space-y-2 text-xs">
-              {recentActivity.map((item) => (
+            <ul className="space-y-2 text-xs max-h-96 overflow-y-auto pr-1">
+              {filteredActivity.map((item) => (
                 <li
                   key={item.id}
-                  className="flex items-center justify-between gap-2 rounded border border-[var(--rol-border-subtle)] bg-[var(--rol-bg-surface-alt)]/40 px-3 py-2"
+                  className="flex flex-wrap items-start justify-between gap-2 rounded border border-[var(--rol-border-subtle)] bg-[var(--rol-bg-surface-alt)]/40 px-3 py-2"
                 >
-                  <span className="inline-flex items-center gap-1.5 font-medium">
-                    <Link2 className="h-3 w-3 text-[var(--rol-accent-gold)]" />
-                    {item.action}
-                  </span>
-                  <span className="text-[var(--rol-ink-muted)]">
+                  <div className="min-w-0 space-y-0.5">
+                    <span className="inline-flex items-center gap-1.5 font-medium text-[var(--rol-ink-primary)]">
+                      <Link2 className="h-3 w-3 shrink-0 text-[var(--rol-accent-gold)]" />
+                      {item.actionLabelCa ?? item.action}
+                      {item.detailSummaryCa ? (
+                        <span className="font-normal text-[var(--rol-ink-secondary)]">
+                          · {item.detailSummaryCa}
+                        </span>
+                      ) : null}
+                    </span>
+                    <p className="text-[11px] text-[var(--rol-ink-muted)]">
+                      {item.actorDisplayName ? `Per: ${item.actorDisplayName}` : null}
+                      {item.actorDisplayName && item.characterName ? ' · ' : null}
+                      {item.characterName ? (
+                        item.characterId ? (
+                          <Link
+                            href={`/campaigns/${campaign.id}/characters/${item.characterId}`}
+                            className="font-medium text-[var(--rol-accent-primary)] hover:underline"
+                          >
+                            {item.characterName}
+                          </Link>
+                        ) : (
+                          <span>{item.characterName}</span>
+                        )
+                      ) : null}
+                    </p>
+                  </div>
+                  <span className="shrink-0 text-[var(--rol-ink-muted)]">
                     {new Date(item.createdAt).toLocaleString('ca-ES')}
                   </span>
                 </li>

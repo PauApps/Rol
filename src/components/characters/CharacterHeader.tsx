@@ -7,6 +7,7 @@ import {
   Dices,
   Footprints,
   Heart,
+  History,
   Moon,
   Pencil,
   Shield,
@@ -41,6 +42,7 @@ interface CharacterHeaderProps {
   onOpenLongRest?: () => void;
   onOpenVirtualDice?: () => void;
   onOpenCopy?: () => void;
+  onOpenHistory?: () => void;
   onOpenGmManage?: () => void;
   onOpenIdentityConfig?: () => void;
   onOpenDelete?: () => void;
@@ -57,6 +59,7 @@ export function CharacterHeader({
   onOpenLongRest,
   onOpenVirtualDice,
   onOpenCopy,
+  onOpenHistory,
   onOpenGmManage,
   onOpenIdentityConfig,
   onOpenDelete,
@@ -268,6 +271,12 @@ export function CharacterHeader({
               <Button size="sm" variant="secondary" onClick={onOpenIdentityConfig}>
                 <Pencil className="h-3.5 w-3.5" />
                 Editar personatge
+              </Button>
+            )}
+            {campaign.canManage && onOpenHistory && (
+              <Button size="sm" variant="secondary" onClick={onOpenHistory}>
+                <History className="h-3.5 w-3.5" />
+                Historial
               </Button>
             )}
             {campaign.canManage && onOpenGmManage && (

@@ -1,6 +1,6 @@
 import { randomInt, randomUUID } from 'node:crypto';
-import { and, desc, eq, sql } from 'drizzle-orm';
-import { campaignMembers, characters, users } from '@/db/schema';
+import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
+import { campaignMembers, characterRevisions, characters, users } from '@/db/schema';
 import type { AppDatabase } from '@/db/types';
 import { normalizeCampaignCreationConfig } from '@/domain/campaigns/creation-config';
 import { badRequest, conflict, forbidden, notFound } from '@/domain/errors';
@@ -39,6 +39,7 @@ import {
   type Dnd5e2014SheetPatchInput,
   type Dnd5e2014SheetPatchOutput,
   type NormalizedCharacterFieldPermissions,
+  type RestoreCharacterRevisionRequestInput,
   type StructuredCustomFieldEntry,
   type VirtualDiceRollRequestInput,
 } from '@/domain/systems/dnd5e-2014';
@@ -49,8 +50,13 @@ import { recordAuditLog } from './audit-service';
 import {
   buildInitialCharacterDiffs,
   computeCharacterStateDiffs,
+  formatRevisionFieldLabelCa,
+  formatRevisionOperationLabelCa,
+  groupCharacterRevisionBatches,
+  reconstructCharacterStateFromRevisions,
   recordCharacterRevisionBatch,
   type CharacterRevisionOperation,
+  type CharacterRevisionStateSnapshot,
 } from './character-revision-service';
 import { ensureRegisteredCampaignMembership } from './player-invitation-service';
 
@@ -2087,5 +2093,487 @@ export async function copyCharacterToCampaign(
     sourceCharacterId,
     targetCampaignId: input.targetCampaignId,
     ownerAssignment: txResult.ownerAssignment,
+  };
+}
+
+export interface CharacterRevisionHistoryAuthor {
+  userId: string | null;
+  memberId: string | null;
+  displayName: string;
+  isGm: boolean;
+}
+
+export interface CharacterRevisionHistoryDiffItem {
+  fieldPath: string;
+  fieldLabelCa: string;
+  previousValue: unknown;
+  newValue: unknown;
+}
+
+export interface CharacterRevisionHistoryBatchItem {
+  batchId: string;
+  versionNumber: number;
+  isLatest: boolean;
+  operation: CharacterRevisionOperation;
+  operationLabelCa: string;
+  createdAt: Date;
+  author: CharacterRevisionHistoryAuthor;
+  reason: string | null;
+  sessionRef: string | null;
+  changedFields: string[];
+  changedFieldLabelsCa: string[];
+  metadata: Record<string, unknown>;
+  canRestoreBefore: boolean;
+  diffs: CharacterRevisionHistoryDiffItem[];
+}
+
+/**
+ * Returns the grouped revision history of a character strictly for the campaign GM.
+ * Players, guests, and unauthorized GMs always receive 403 Forbidden.
+ */
+export async function listCharacterRevisionHistory(
+  db: AppDatabase,
+  ctx: AuthContext | null,
+  campaignId: string,
+  characterId: string
+): Promise<{
+  characterId: string;
+  characterName: string;
+  currentUpdatedAt: Date;
+  totalBatches: number;
+  batches: CharacterRevisionHistoryBatchItem[];
+}> {
+  const access = await assertCampaignAccess(db, ctx, campaignId);
+  if (access.accessRole !== 'gm') {
+    throw forbidden(
+      'GM_ONLY_HISTORY_FORBIDDEN',
+      'Només el Director de Joc pot consultar l’historial de revisions d’un personatge.'
+    );
+  }
+
+  const [existing] = await db
+    .select({
+      id: characters.id,
+      name: characters.name,
+      updatedAt: characters.updatedAt,
+    })
+    .from(characters)
+    .where(and(eq(characters.id, characterId), eq(characters.campaignId, access.campaign.id)))
+    .limit(1);
+
+  if (!existing) {
+    throw notFound('CHARACTER_NOT_FOUND', 'Personatge no trobat dins d’aquesta campanya.');
+  }
+
+  const rawRows = await db
+    .select()
+    .from(characterRevisions)
+    .where(
+      and(
+        eq(characterRevisions.characterId, existing.id),
+        eq(characterRevisions.campaignId, access.campaign.id)
+      )
+    )
+    .orderBy(asc(characterRevisions.createdAt));
+
+  const grouped = groupCharacterRevisionBatches(rawRows);
+  const userIds = Array.from(
+    new Set(grouped.map((b) => b.changedByUserId).filter((v): v is string => Boolean(v)))
+  );
+  const memberIds = Array.from(
+    new Set(grouped.map((b) => b.changedByMemberId).filter((v): v is string => Boolean(v)))
+  );
+
+  const userNameMap = new Map<string, string>();
+  if (userIds.length > 0) {
+    const userRows = await db
+      .select({ id: users.id, displayName: users.displayName })
+      .from(users)
+      .where(inArray(users.id, userIds));
+    for (const u of userRows) {
+      userNameMap.set(u.id, u.displayName);
+    }
+  }
+
+  const memberNameMap = new Map<string, string>();
+  if (memberIds.length > 0) {
+    const memberRows = await db
+      .select({ id: campaignMembers.id, displayName: campaignMembers.displayName })
+      .from(campaignMembers)
+      .where(inArray(campaignMembers.id, memberIds));
+    for (const m of memberRows) {
+      memberNameMap.set(m.id, m.displayName);
+    }
+  }
+
+  const totalBatches = grouped.length;
+  const items: CharacterRevisionHistoryBatchItem[] = grouped.map((batch, idx) => {
+    const isGmAuthor =
+      batch.changedByMemberId === null &&
+      batch.changedByUserId !== null &&
+      batch.changedByUserId === access.campaign.gmUserId;
+    const displayName =
+      (batch.changedByUserId ? userNameMap.get(batch.changedByUserId) : undefined) ??
+      (batch.changedByMemberId ? memberNameMap.get(batch.changedByMemberId) : undefined) ??
+      (isGmAuthor ? 'Director de Joc' : 'Usuari desconegut');
+
+    const isInitialBatch =
+      batch.operation === 'character.base_created' ||
+      batch.operation === 'character.copied_from_campaign';
+
+    return {
+      batchId: batch.batchId,
+      versionNumber: idx + 1,
+      isLatest: idx === totalBatches - 1,
+      operation: batch.operation,
+      operationLabelCa: formatRevisionOperationLabelCa(batch.operation),
+      createdAt: batch.createdAt,
+      author: {
+        userId: batch.changedByUserId,
+        memberId: batch.changedByMemberId,
+        displayName,
+        isGm: isGmAuthor,
+      },
+      reason: batch.reason,
+      sessionRef: batch.sessionRef,
+      changedFields: batch.changedFields,
+      changedFieldLabelsCa: batch.changedFields.map(formatRevisionFieldLabelCa),
+      metadata: batch.metadata,
+      canRestoreBefore: !isInitialBatch,
+      diffs: batch.diffs.map((d) => ({
+        fieldPath: d.fieldPath,
+        fieldLabelCa: formatRevisionFieldLabelCa(d.fieldPath),
+        previousValue: d.previousValue,
+        newValue: d.newValue,
+      })),
+    };
+  });
+
+  return {
+    characterId: existing.id,
+    characterName: existing.name,
+    currentUpdatedAt: existing.updatedAt,
+    totalBatches,
+    batches: items.reverse(),
+  };
+}
+
+/**
+ * Non-destructively restores a character to the complete coherent state captured at a prior
+ * revision batch (strictly GM-only, row-locked, Zod-validated, and logged as a new revision).
+ * Prior revisions are NEVER deleted or mutated.
+ */
+export async function restoreCharacterRevision(
+  db: AppDatabase,
+  ctx: AuthContext | null,
+  campaignId: string,
+  characterId: string,
+  input: RestoreCharacterRevisionRequestInput
+) {
+  const access = await assertCampaignAccess(db, ctx, campaignId);
+  if (access.accessRole !== 'gm') {
+    throw forbidden(
+      'GM_ONLY_RESTORE_FORBIDDEN',
+      'Només el Director de Joc pot restaurar versions anteriors d’un personatge.'
+    );
+  }
+
+  const creationConfig = normalizeCampaignCreationConfig(access.campaign.creationConfig);
+  const systemDef = getGameSystem(access.campaign.systemId);
+  if (!systemDef) {
+    throw badRequest('SYSTEM_NOT_REGISTERED', 'Sistema de rol no registrat al domini.');
+  }
+
+  const txResult = await db.transaction(async (tx) => {
+    const [existing] = await tx
+      .select()
+      .from(characters)
+      .where(and(eq(characters.id, characterId), eq(characters.campaignId, access.campaign.id)))
+      .for('update')
+      .limit(1);
+
+    if (!existing) {
+      throw notFound('CHARACTER_NOT_FOUND', 'Personatge no trobat dins d’aquesta campanya.');
+    }
+
+    if (
+      input.expectedUpdatedAt !== undefined &&
+      !matchesExpectedUpdatedAt(existing.updatedAt, input.expectedUpdatedAt)
+    ) {
+      throw conflict(
+        'STALE_CHARACTER_STATE',
+        'Les dades del personatge han canviat des de l’última càrrega. Recarrega la fitxa abans de restaurar una versió.'
+      );
+    }
+
+    const rawRows = await tx
+      .select()
+      .from(characterRevisions)
+      .where(
+        and(
+          eq(characterRevisions.characterId, existing.id),
+          eq(characterRevisions.campaignId, access.campaign.id)
+        )
+      )
+      .orderBy(asc(characterRevisions.createdAt));
+
+    const grouped = groupCharacterRevisionBatches(rawRows);
+    const targetIdx = grouped.findIndex((b) => b.batchId === input.targetBatchId);
+    if (targetIdx === -1) {
+      throw notFound('REVISION_NOT_FOUND', 'La revisió indicada no existeix per a aquest personatge.');
+    }
+    const targetBatch = grouped[targetIdx];
+    const targetVersionNumber = targetIdx + 1;
+
+    if (
+      input.position === 'before' &&
+      (targetBatch.operation === 'character.base_created' ||
+        targetBatch.operation === 'character.copied_from_campaign')
+    ) {
+      throw badRequest(
+        'CANNOT_RESTORE_BEFORE_CREATION',
+        'No es pot restaurar l’estat anterior a la creació del personatge.'
+      );
+    }
+
+    const currentPermissions = normalizeFieldPermissions(existing.fieldPermissions);
+    const currentNormalizedSheet = normalizeDnd5e2014Sheet(existing.sheetData, existing.name);
+    const currentSnapshot: CharacterRevisionStateSnapshot = {
+      name: existing.name,
+      memberId: existing.memberId,
+      sheetData: currentNormalizedSheet,
+      customFields: cloneJsonObject(existing.customFields),
+      fieldPermissions: currentPermissions,
+      gmNotes: existing.gmNotes,
+    };
+
+    const candidate = reconstructCharacterStateFromRevisions({
+      currentState: currentSnapshot,
+      rows: rawRows,
+      targetBatchId: input.targetBatchId,
+      position: input.position,
+    });
+
+    const nextName = candidate.name.trim();
+    if (nextName.length < 1 || nextName.length > 100) {
+      throw badRequest(
+        'INVALID_CHARACTER_NAME',
+        'El nom del personatge a la versió seleccionada no és vàlid.'
+      );
+    }
+
+    const normalizedCandidateSheet = normalizeDnd5e2014Sheet(candidate.sheetData, nextName);
+    normalizedCandidateSheet.generalInfo.name = nextName;
+    const sheetCheck = dnd5e2014SheetSchema.safeParse(normalizedCandidateSheet);
+    if (!sheetCheck.success) {
+      throw badRequest(
+        'INVALID_CHARACTER_SHEET',
+        sheetCheck.error.issues[0]?.message ??
+          'La fitxa reconstruïda no compleix l’esquema oficial de D&D 5e (2014).',
+        sheetCheck.error.issues
+      );
+    }
+    const validatedSheet = sheetCheck.data as Dnd5e2014SheetData;
+
+    // Validate restored custom fields defensively
+    const nextCustomFields: Record<string, unknown> = {};
+    for (const [rawKey, rawVal] of Object.entries(candidate.customFields ?? {})) {
+      const cleanKey = rawKey.trim();
+      if (!cleanKey) continue;
+      if (isStructuredCustomField(rawVal)) {
+        const validatedKey = validateCustomFieldKey(cleanKey);
+        const validatedValue = validateCustomFieldValueForType(rawVal.type, rawVal.value);
+        nextCustomFields[validatedKey] = {
+          _rolField: 1,
+          label: rawVal.label.trim() || validatedKey,
+          type: rawVal.type,
+          value: validatedValue,
+          visibility: rawVal.visibility,
+          playerEditable: rawVal.visibility === 'gm_only' ? false : Boolean(rawVal.playerEditable),
+        } satisfies StructuredCustomFieldEntry;
+      } else if (rawVal !== null && rawVal !== undefined) {
+        nextCustomFields[cleanKey] = rawVal;
+      }
+    }
+
+    const nextFieldPermissions = normalizeFieldPermissions(candidate.fieldPermissions);
+    const nextGmNotes = typeof candidate.gmNotes === 'string' ? candidate.gmNotes : '';
+
+    const warnings: string[] = [];
+    let nextMemberId: string | null = candidate.memberId;
+    if (nextMemberId !== null) {
+      const [activeMember] = await tx
+        .select({ id: campaignMembers.id })
+        .from(campaignMembers)
+        .where(
+          and(
+            eq(campaignMembers.id, nextMemberId),
+            eq(campaignMembers.campaignId, access.campaign.id),
+            eq(campaignMembers.status, 'active')
+          )
+        )
+        .limit(1);
+
+      if (!activeMember) {
+        let fallbackMemberId: string | null = null;
+        if (existing.memberId !== null) {
+          const [currentActive] = await tx
+            .select({ id: campaignMembers.id })
+            .from(campaignMembers)
+            .where(
+              and(
+                eq(campaignMembers.id, existing.memberId),
+                eq(campaignMembers.campaignId, access.campaign.id),
+                eq(campaignMembers.status, 'active')
+              )
+            )
+            .limit(1);
+          fallbackMemberId = currentActive?.id ?? null;
+        }
+        nextMemberId = fallbackMemberId;
+        warnings.push(
+          'El propietari d’aquella versió ja no és membre actiu de la campanya; s’ha mantingut la titularitat vigent.'
+        );
+      }
+    }
+
+    const creationValidation = validateCharacterAgainstCampaignConfig(
+      validatedSheet,
+      creationConfig,
+      { isGm: true, isCreation: false }
+    );
+    warnings.push(...creationValidation.warnings);
+
+    if (validatedSheet.raceAndClass.classes.length >= 2) {
+      const mcCheck = validateMulticlassPrerequisites(
+        validatedSheet.raceAndClass.classes,
+        validatedSheet.abilities
+      );
+      if (!mcCheck.eligible) {
+        warnings.push(...mcCheck.unmetRequirements);
+      }
+    }
+
+    const finalSnapshot: CharacterRevisionStateSnapshot = {
+      name: nextName,
+      memberId: nextMemberId,
+      sheetData: validatedSheet,
+      customFields: nextCustomFields,
+      fieldPermissions: nextFieldPermissions,
+      gmNotes: nextGmNotes,
+    };
+
+    const diffs = computeCharacterStateDiffs(currentSnapshot, finalSnapshot);
+    if (diffs.length === 0) {
+      throw badRequest(
+        'REVISION_ALREADY_CURRENT',
+        'La fitxa ja es troba exactament en l’estat d’aquesta versió.'
+      );
+    }
+
+    const nextUpdatedAt = new Date(Math.max(Date.now(), existing.updatedAt.getTime() + 1));
+    const updatedRows = await tx
+      .update(characters)
+      .set({
+        name: nextName,
+        schemaVersion: systemDef.schemaVersion,
+        sheetData: validatedSheet,
+        customFields: nextCustomFields,
+        fieldPermissions: nextFieldPermissions,
+        gmNotes: nextGmNotes,
+        memberId: nextMemberId,
+        updatedAt: nextUpdatedAt,
+      })
+      .where(
+        and(
+          eq(characters.id, existing.id),
+          eq(characters.campaignId, access.campaign.id),
+          matchesCurrentUpdatedAtSql(existing.updatedAt)
+        )
+      )
+      .returning({ id: characters.id });
+
+    if (updatedRows.length === 0) {
+      throw conflict(
+        'STALE_CHARACTER_STATE',
+        'S’ha detectat una actualització concurrent sobre aquest personatge. Recarrega la fitxa abans de tornar a restaurar.'
+      );
+    }
+
+    const actor = resolveCampaignActorIds(ctx, access);
+    const defaultReason =
+      input.position === 'before'
+        ? `Restauració de l’estat previ a la versió #${targetVersionNumber}`
+        : `Restauració de la versió #${targetVersionNumber}`;
+    const resolvedReason = input.reason?.trim() || defaultReason;
+
+    const revisionBatch = await recordCharacterRevisionBatch(tx, {
+      characterId: existing.id,
+      campaignId: access.campaign.id,
+      changedByUserId: actor.userId,
+      changedByMemberId: actor.memberId,
+      operation: 'character.revision_restored',
+      diffs,
+      reason: resolvedReason,
+      sessionRef: input.sessionRef,
+      createdAt: nextUpdatedAt,
+      metadata: {
+        restoredFromBatchId: targetBatch.batchId,
+        restoredVersionNumber: targetVersionNumber,
+        position: input.position,
+      },
+    });
+
+    await recordAuditLog(tx, {
+      actorUserId: actor.userId,
+      actorMemberId: actor.memberId,
+      campaignId: access.campaign.id,
+      action: 'character.revision_restored',
+      targetType: 'character',
+      targetId: existing.id,
+      metadata: {
+        batchId: revisionBatch.batchId,
+        restoredFromBatchId: targetBatch.batchId,
+        restoredVersionNumber: targetVersionNumber,
+        position: input.position,
+        changedFields: revisionBatch.changedFields,
+      },
+    });
+
+    if (existing.memberId !== nextMemberId) {
+      await recordAuditLog(tx, {
+        actorUserId: actor.userId,
+        actorMemberId: actor.memberId,
+        campaignId: access.campaign.id,
+        action: 'character.owner_changed',
+        targetType: 'character',
+        targetId: existing.id,
+        metadata: {
+          batchId: revisionBatch.batchId,
+          previousMemberId: existing.memberId,
+          newMemberId: nextMemberId,
+          reason: 'revision_restore',
+        },
+      });
+    }
+
+    return {
+      existingId: existing.id,
+      newBatchId: revisionBatch.batchId,
+      restoredFromBatchId: targetBatch.batchId,
+      restoredVersionNumber: targetVersionNumber,
+      warnings: Array.from(new Set(warnings)),
+    };
+  });
+
+  const character = await getCampaignCharacter(db, ctx, campaignId, txResult.existingId);
+  return {
+    character: {
+      ...character,
+      warnings: txResult.warnings,
+    },
+    newBatchId: txResult.newBatchId,
+    restoredFromBatchId: txResult.restoredFromBatchId,
+    restoredVersionNumber: txResult.restoredVersionNumber,
   };
 }

@@ -6,6 +6,7 @@ import {
   characters,
   gameSystems,
   playerInvitations,
+  users,
   type CampaignStatus,
 } from '@/db/schema';
 import type { AppDatabase } from '@/db/types';
@@ -330,6 +331,149 @@ async function fetchCampaignCounts(db: AppDatabase, campaignIds: string[]) {
   return { players: playersMap, characters: charsMap };
 }
 
+export type CampaignActivityCategory = 'character' | 'player' | 'campaign';
+
+const CAMPAIGN_AUDIT_ACTION_META: Record<
+  string,
+  { labelCa: string; category: CampaignActivityCategory }
+> = {
+  'campaign.created': { labelCa: 'Campanya creada', category: 'campaign' },
+  'campaign.updated': { labelCa: 'Campanya actualitzada', category: 'campaign' },
+  'campaign.creation_config_updated': {
+    labelCa: 'Regles de creació actualitzades',
+    category: 'campaign',
+  },
+  'campaign.trashed': { labelCa: 'Campanya enviada a la paperera', category: 'campaign' },
+  'campaign.restored': { labelCa: 'Campanya recuperada', category: 'campaign' },
+  'campaign.purged': { labelCa: 'Campanya eliminada definitivament', category: 'campaign' },
+  'player_invitation.created': { labelCa: 'Invitació de jugador creada', category: 'player' },
+  'player_invitation.revoked': { labelCa: 'Invitació de jugador revocada', category: 'player' },
+  'player_invitation.accepted_guest': {
+    labelCa: 'Convidat unit a la campanya',
+    category: 'player',
+  },
+  'player_invitation.accepted_register': {
+    labelCa: 'Jugador registrat unit a la campanya',
+    category: 'player',
+  },
+  'player_invitation.accepted_login': {
+    labelCa: 'Jugador unit a la campanya',
+    category: 'player',
+  },
+  'player_recovery.created': { labelCa: 'Enllaç de recuperació generat', category: 'player' },
+  'player_recovery.accepted': { labelCa: 'Accés de convidat recuperat', category: 'player' },
+  'player_identity.linked_new_account': {
+    labelCa: 'Convidat vinculat a un compte nou',
+    category: 'player',
+  },
+  'player_identity.linked_existing_account': {
+    labelCa: 'Convidat vinculat a un compte existent',
+    category: 'player',
+  },
+  'campaign_member.revoked': { labelCa: 'Accés de jugador revocat', category: 'player' },
+  'campaign_member.auto_joined_from_copy': {
+    labelCa: 'Jugador incorporat per còpia de personatge',
+    category: 'player',
+  },
+  'character.base_created': { labelCa: 'Personatge creat', category: 'character' },
+  'character.copied_from_campaign': {
+    labelCa: 'Personatge copiat d’una altra campanya',
+    category: 'character',
+  },
+  'character.updated': { labelCa: 'Fitxa actualitzada', category: 'character' },
+  'character.leveled_up': { labelCa: 'Pujada de nivell', category: 'character' },
+  'character.owner_changed': { labelCa: 'Canvi de propietari', category: 'character' },
+  'character.short_rest': { labelCa: 'Descans curt', category: 'character' },
+  'character.long_rest': { labelCa: 'Descans llarg', category: 'character' },
+  'character.custom_field_created': {
+    labelCa: 'Camp personalitzat creat',
+    category: 'character',
+  },
+  'character.custom_field_updated': {
+    labelCa: 'Camp personalitzat actualitzat',
+    category: 'character',
+  },
+  'character.custom_field_deleted': {
+    labelCa: 'Camp personalitzat eliminat',
+    category: 'character',
+  },
+  'character.revision_restored': {
+    labelCa: 'Versió anterior restaurada',
+    category: 'character',
+  },
+  'character.deleted': { labelCa: 'Personatge eliminat', category: 'character' },
+};
+
+export function formatCampaignAuditActionCa(action: string): {
+  labelCa: string;
+  category: CampaignActivityCategory;
+} {
+  return (
+    CAMPAIGN_AUDIT_ACTION_META[action] ?? {
+      labelCa: action,
+      category: 'campaign',
+    }
+  );
+}
+
+function isGmPrivateChangedField(fieldPath: string, gmOnlyFields: ReadonlyArray<string>): boolean {
+  if (fieldPath === 'gmNotes' || fieldPath === 'fieldPermissions') return true;
+  return gmOnlyFields.some((g) => fieldPath === g || fieldPath.startsWith(`${g}.`));
+}
+
+function buildSafeAuditDetailSummary(
+  action: string,
+  metadata: Record<string, unknown> | null | undefined,
+  isGm: boolean
+): string | null {
+  if (!metadata || typeof metadata !== 'object') return null;
+  if (action === 'character.leveled_up') {
+    const prev = metadata.previousLevel;
+    const next = metadata.newLevel;
+    if (typeof prev === 'number' && typeof next === 'number') {
+      return `Nivell ${prev} → ${next}`;
+    }
+  }
+  if (isGm && action === 'character.revision_restored') {
+    const versionNum = metadata.restoredVersionNumber;
+    if (typeof versionNum === 'number') {
+      return `Versió #${versionNum}`;
+    }
+  }
+  if (isGm && action === 'character.owner_changed') {
+    return metadata.reason === 'identity_merge'
+      ? 'Fusió d’identitat'
+      : metadata.reason === 'revision_restore'
+        ? 'Per restauració de versió'
+        : 'Titularitat reassignada';
+  }
+  if (isGm && (action === 'character.short_rest' || action === 'character.long_rest')) {
+    const summary = metadata.summary;
+    if (summary && typeof summary === 'object' && !Array.isArray(summary)) {
+      const hp = (summary as Record<string, unknown>).hpRestored;
+      if (typeof hp === 'number' && hp > 0) {
+        return `PV recuperats: +${hp}`;
+      }
+    }
+  }
+  if (action === 'campaign.updated') {
+    const prev = metadata.previousStatus;
+    const next = metadata.newStatus;
+    if (typeof prev === 'string' && typeof next === 'string' && prev !== next) {
+      const map: Record<string, string> = {
+        active: 'Activa',
+        paused: 'Pausada',
+        finished: 'Finalitzada',
+      };
+      return `Estat: ${map[prev] ?? prev} → ${map[next] ?? next}`;
+    }
+  }
+  if (isGm && action === 'character.deleted' && typeof metadata.name === 'string') {
+    return metadata.name;
+  }
+  return null;
+}
+
 const SHARED_PLAYER_AUDIT_ACTIONS = new Set([
   'campaign.created',
   'campaign.updated',
@@ -364,22 +508,96 @@ export async function getCampaignDetail(
 
   const counts = await fetchCampaignCounts(db, [access.campaign.id]);
 
+  const campaignCharRows = await db
+    .select({
+      id: characters.id,
+      name: characters.name,
+      fieldPermissions: characters.fieldPermissions,
+    })
+    .from(characters)
+    .where(eq(characters.campaignId, access.campaign.id));
+
+  const charMetaMap = new Map<string, { name: string; gmOnlyFields: string[] }>();
+  for (const ch of campaignCharRows) {
+    const perms = ch.fieldPermissions as { gmOnlyFields?: unknown } | null;
+    const gmOnlyFields = Array.isArray(perms?.gmOnlyFields)
+      ? perms.gmOnlyFields.filter((v): v is string => typeof v === 'string')
+      : [];
+    charMetaMap.set(ch.id, { name: ch.name, gmOnlyFields });
+  }
+
   const rawActivity = await db
     .select({
       id: auditLogs.id,
       action: auditLogs.action,
       targetType: auditLogs.targetType,
+      targetId: auditLogs.targetId,
+      metadata: auditLogs.metadata,
       createdAt: auditLogs.createdAt,
+      actorUserId: auditLogs.actorUserId,
+      actorUserName: users.displayName,
+      actorMemberName: campaignMembers.displayName,
     })
     .from(auditLogs)
+    .leftJoin(users, eq(auditLogs.actorUserId, users.id))
+    .leftJoin(campaignMembers, eq(auditLogs.actorMemberId, campaignMembers.id))
     .where(eq(auditLogs.campaignId, access.campaign.id))
     .orderBy(desc(auditLogs.createdAt))
-    .limit(30);
+    .limit(80);
 
-  const visibleActivity =
-    access.accessRole === 'gm'
-      ? rawActivity.slice(0, 15)
-      : rawActivity.filter((item) => SHARED_PLAYER_AUDIT_ACTIONS.has(item.action)).slice(0, 15);
+  const isGm = access.accessRole === 'gm';
+  const filteredActivity = isGm
+    ? rawActivity
+    : rawActivity.filter((item) => {
+        if (!SHARED_PLAYER_AUDIT_ACTIONS.has(item.action)) {
+          return false;
+        }
+        if (item.action === 'character.updated' && item.metadata && typeof item.metadata === 'object') {
+          const changed = (item.metadata as Record<string, unknown>).changedFields;
+          if (Array.isArray(changed) && changed.length > 0) {
+            const charInfo = item.targetId ? charMetaMap.get(item.targetId) : undefined;
+            const gmOnlyFields = charInfo?.gmOnlyFields ?? [];
+            const allPrivate = changed.every(
+              (f) => typeof f === 'string' && isGmPrivateChangedField(f, gmOnlyFields)
+            );
+            if (allPrivate) {
+              return false;
+            }
+          }
+        }
+        return true;
+      });
+
+  const visibleActivity = filteredActivity.slice(0, 40).map((item) => {
+    const meta = formatCampaignAuditActionCa(item.action);
+    const isCharTarget = item.targetType === 'character' && item.targetId !== null;
+    const charInfo = isCharTarget ? charMetaMap.get(item.targetId!) : undefined;
+    const deletedName =
+      isGm &&
+      item.action === 'character.deleted' &&
+      item.metadata &&
+      typeof item.metadata === 'object' &&
+      typeof (item.metadata as Record<string, unknown>).name === 'string'
+        ? ((item.metadata as Record<string, unknown>).name as string)
+        : null;
+    const actorDisplayName =
+      item.actorUserName ??
+      item.actorMemberName ??
+      (item.actorUserId === access.campaign.gmUserId ? 'Director de Joc' : 'Sistema');
+
+    return {
+      id: item.id,
+      action: item.action,
+      actionLabelCa: meta.labelCa,
+      category: meta.category,
+      targetType: item.targetType,
+      actorDisplayName,
+      characterId: charInfo ? item.targetId : null,
+      characterName: charInfo?.name ?? deletedName,
+      detailSummaryCa: buildSafeAuditDetailSummary(item.action, item.metadata, isGm),
+      createdAt: item.createdAt,
+    };
+  });
 
   const baseCampaign = {
     id: access.campaign.id,

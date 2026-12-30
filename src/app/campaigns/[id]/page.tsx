@@ -107,7 +107,13 @@ export default async function CampaignDetailPage({
         recentActivity={detail.recentActivity.map((item) => ({
           id: item.id,
           action: item.action,
+          actionLabelCa: item.actionLabelCa,
+          category: item.category,
           targetType: item.targetType,
+          actorDisplayName: item.actorDisplayName,
+          characterId: item.characterId,
+          characterName: item.characterName,
+          detailSummaryCa: item.detailSummaryCa,
           createdAt: item.createdAt.toISOString(),
         }))}
         members={
